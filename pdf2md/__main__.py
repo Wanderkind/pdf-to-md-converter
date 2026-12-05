@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Command-line interface: python -m pdf2md input.pdf [-o output.md] [--embed-images]"""
 import argparse
 import os

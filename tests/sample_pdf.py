@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Build a synthetic report PDF that exercises every layout feature the converter handles.
 
 Run directly to write tests/sample.pdf (used by the web page's "try a sample" button).

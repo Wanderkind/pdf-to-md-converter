@@ -79,3 +79,11 @@ Pushes to `main` run the tests and deploy `_site/` to GitHub Pages
 The browser build pins Pyodide 0.29.0 and the PyMuPDF 1.28.2 WebAssembly wheel from PyPI
 (`web/worker.js`). The converter runs in a Web Worker because PyMuPDF's WebAssembly module is
 too large to compile on the main thread.
+
+## License
+
+[GNU AGPL-3.0-or-later](LICENSE). The converter is built on
+[PyMuPDF](https://github.com/pymupdf/PyMuPDF), which is licensed under the AGPL-3.0 (or a commercial
+license from Artifex), so this project uses the same license. If you redistribute it or run a
+modified version as a network service, you must publish your source under the AGPL too. See
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the licenses of the libraries the web app loads.

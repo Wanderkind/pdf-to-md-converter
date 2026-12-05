@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 """Layout-preserving PDF -> Markdown conversion built on PyMuPDF.
 
 The converter keeps every word of the body text and rebuilds the visual

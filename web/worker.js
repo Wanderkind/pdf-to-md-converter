@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 /* Runs the Python converter (pdf2md/converter.py) on PyMuPDF inside Pyodide.
  * A worker is required: PyMuPDF's WebAssembly module is too large to be
  * compiled synchronously on the main thread. */
