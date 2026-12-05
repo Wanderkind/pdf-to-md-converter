@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>PDF → Markdown Converter</title>
   <meta name="description" content="Layout-preserving PDF to Markdown conversion that runs entirely in your browser.">
+  <meta name="color-scheme" content="light dark">
+  <script src="theme.js"></script>
   <link rel="stylesheet" href="style.css">
   <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js" defer></script>
   <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js" defer></script>
@@ -13,7 +15,15 @@
 <body>
   <header class="top">
     <div class="wrap">
-      <h1>PDF → Markdown</h1>
+      <div class="top-row">
+        <h1>PDF → Markdown</h1>
+        <fieldset class="theme">
+          <legend>Color theme</legend>
+          <label><input type="radio" name="theme" value="light">Light</label>
+          <label><input type="radio" name="theme" value="dark">Dark</label>
+          <label><input type="radio" name="theme" value="system">System</label>
+        </fieldset>
+      </div>
       <p class="lede">Layout-preserving conversion of report-style PDFs: headings, tables, call-out boxes,
         lists, code blocks and figures. Every word of the body text is kept, and each result is checked
         against the PDF.</p>
