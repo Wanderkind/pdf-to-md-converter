@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PDF → Markdown Converter</title>
+  <meta name="description" content="Layout-preserving PDF to Markdown conversion that runs entirely in your browser.">
+  <link rel="stylesheet" href="style.css">
+  <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div class="wrap">
+      <h1>PDF → Markdown</h1>
+      <p class="lede">Layout-preserving conversion of report-style PDFs: headings, tables, call-out boxes,
+        lists, code blocks and figures. Every word of the body text is kept, and each result is checked
+        against the PDF.</p>
+      <p class="privacy">Runs entirely in your browser (Python + PyMuPDF compiled to WebAssembly).
+        Your PDFs are never uploaded.</p>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="panel">
+      <div id="engine" class="engine loading" role="status" aria-live="polite">
+        <span class="dot"></span><span id="engine-text">Preparing converter…</span>
+      </div>
+
+      <label id="drop" class="drop" for="file">
+        <input id="file" type="file" accept="application/pdf,.pdf" multiple>
+        <strong>Drop PDF files here</strong>
+        <span>or click to choose files</span>
+      </label>
+      <p class="sample">No PDF at hand? <button id="sample" type="button" class="link">Try the sample PDF</button></p>
+
+      <fieldset class="options">
+        <legend>Options</legend>
+        <div class="opt-row">
+          <span class="opt-label">Images</span>
+          <label><input type="radio" name="images" value="embed" checked> Embed in the .md file
+            <small>(one self-contained file)</small></label>
+          <label><input type="radio" name="images" value="assets"> Separate image files
+            <small>(.zip with an assets folder)</small></label>
+        </div>
+        <label><input type="checkbox" id="opt-markers" checked> Page markers <small>(hidden <code>&lt;!-- Page N --&gt;</code> comments)</small></label>
+        <label><input type="checkbox" id="opt-merge" checked> Merge tables that continue onto the next page</label>
+        <label><input type="checkbox" id="opt-running" checked> Remove running headers, footers and page numbers</label>
+      </fieldset>
+    </section>
+
+    <section id="results" aria-live="polite"></section>
+
+    <section class="notes">
+      <h2>What gets converted automatically</h2>
+      <ul>
+        <li>Heading levels from font sizes; a centred cover page with the title on one heading.</li>
+        <li>Tables rebuilt cell by cell, including wrapped cells, header rows, header-less key/value tables
+          and tables that continue across pages.</li>
+        <li>Shaded call-out boxes as block quotes; bullets and numbered lists; two-column lists such as a
+          contents page.</li>
+        <li>Pseudo-code and schema blocks as code blocks with indentation.</li>
+        <li>Paragraphs and references broken by page or column breaks joined back together.</li>
+        <li>Figures extracted (embedded or as files) with the caption as alt text.</li>
+      </ul>
+      <h2>Still worth a look by hand</h2>
+      <ul>
+        <li>Figures are raster images: their contents are not transcribed into text.</li>
+        <li>Multi-column body text, footnotes and equations are converted as plain paragraphs.</li>
+        <li>Scanned PDFs have no text layer and need OCR first.</li>
+      </ul>
+    </section>
+  </main>
+
+  <footer class="wrap foot">
+    <a href="https://github.com/Wanderkind/pdf-to-md-converter">Source on GitHub</a> ·
+    Command line: <code>python -m pdf2md file.pdf</code>
+  </footer>
+
+  <template id="card-tpl">
+    <article class="card">
+      <header class="card-head">
+        <h3 class="name"></h3>
+        <span class="badge"></span>
+      </header>
+      <p class="stats"></p>
+      <p class="check"></p>
+      <div class="actions">
+        <button type="button" class="dl-md">Download .md</button>
+        <button type="button" class="dl-zip" hidden>Download .zip</button>
+        <button type="button" class="copy">Copy Markdown</button>
+      </div>
+      <div class="tabs" role="tablist">
+        <button type="button" role="tab" class="tab active" data-view="preview">Preview</button>
+        <button type="button" role="tab" class="tab" data-view="source">Markdown</button>
+      </div>
+      <div class="view preview markdown-body"></div>
+      <pre class="view source" hidden></pre>
+    </article>
+  </template>
+</body>
+</html>
