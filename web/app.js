@@ -77,17 +77,60 @@ function renderPreview(md, assets) {
   return DOMPurify.sanitize(marked.parse(text, { gfm: true }));
 }
 
-function addCard(name) {
+function renderPages(bytes) {
+  const id = nextId++;
+  return new Promise((resolve, reject) => {
+    pending.set(id, { resolve, reject });
+    worker.postMessage({ type: "render", id, bytes, width: 900 });
+  });
+}
+
+// The original PDF, rendered page by page to images by the same engine (works in every browser).
+function pdfPages(pages, name, url) {
+  const wrap = document.createElement("div");
+  wrap.className = "pdf-pages";
+  pages.forEach((b64, i) => {
+    const img = Object.assign(document.createElement("img"), {
+      src: "data:image/png;base64," + b64, alt: `${name}, page ${i + 1}`, loading: "lazy",
+    });
+    const label = Object.assign(document.createElement("div"), { className: "page-label", textContent: `Page ${i + 1}` });
+    wrap.append(label, img);
+  });
+  const note = document.createElement("p");
+  note.className = "pdf-note";
+  note.append(Object.assign(document.createElement("a"), {
+    href: url, target: "_blank", rel: "noopener", textContent: "Open the original PDF in a new tab",
+  }));
+  return [note, wrap];
+}
+
+function addCard(name, bytes) {
   const node = $("#card-tpl").content.firstElementChild.cloneNode(true);
   node.querySelector(".name").textContent = name;
   node.querySelector(".badge").textContent = "Converting…";
   node.querySelector(".badge").className = "badge busy";
   $("#results").prepend(node);
+  let pages = null;
+  const views = ["preview", "original", "split", "source"];
   for (const tab of node.querySelectorAll(".tab")) {
-    tab.addEventListener("click", () => {
+    tab.addEventListener("click", async () => {
+      const view = tab.dataset.view;
       node.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t === tab));
-      node.querySelector(".preview").hidden = tab.dataset.view !== "preview";
-      node.querySelector(".source").hidden = tab.dataset.view !== "source";
+      for (const v of views) node.querySelector("." + v).hidden = v !== view;
+      if (view !== "original" && view !== "split") return;
+      const target = node.querySelector(view === "original" ? ".original" : ".split-pdf");
+      if (target.dataset.filled) return;
+      target.dataset.filled = "1";
+      target.textContent = "Rendering pages…";
+      try {
+        pages = pages || renderPages(bytes);
+        const url = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
+        target.replaceChildren(...pdfPages(await pages, name, url));
+      } catch (err) {
+        target.textContent = "Could not render the PDF: " + err.message;
+        delete target.dataset.filled;
+        pages = null;
+      }
     });
   }
   return node;
@@ -127,12 +170,18 @@ function fillCard(node, name, r) {
   node.querySelector(".source").textContent = r.markdown;
   const html = renderPreview(r.markdown, r.assets);
   const preview = node.querySelector(".preview");
-  if (html === null) preview.textContent = "Preview unavailable (renderer did not load). Use the Markdown tab.";
-  else preview.innerHTML = html;
+  const splitMd = node.querySelector(".split-md");
+  if (html === null) {
+    preview.textContent = "Preview unavailable (renderer did not load). Use the Markdown tab.";
+    splitMd.textContent = preview.textContent;
+  } else {
+    preview.innerHTML = html;
+    splitMd.innerHTML = html;
+  }
 }
 
 async function handle(name, bytes) {
-  const node = addCard(name);
+  const node = addCard(name, bytes);
   try {
     const r = await convertBytes(bytes, name);
     fillCard(node, name, r);

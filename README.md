@@ -5,6 +5,8 @@ rebuilds the visual structure and checks the result against the PDF.
 
 **Web app:** https://wanderkind.github.io/pdf-to-md-converter/ runs entirely in the browser.
 Python and PyMuPDF are compiled to WebAssembly (Pyodide), so PDFs are never uploaded anywhere.
+Each result can be compared with the original: the **Original PDF** and **Side by side** tabs show
+the PDF's pages (rendered in the browser) next to the Markdown preview. A sample PDF is built in.
 
 ## What it does automatically
 

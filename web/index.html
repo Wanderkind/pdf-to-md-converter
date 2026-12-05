@@ -33,7 +33,8 @@
         <strong>Drop PDF files here</strong>
         <span>or click to choose files</span>
       </label>
-      <p class="sample">No PDF at hand? <button id="sample" type="button" class="link">Try the sample PDF</button></p>
+      <p class="sample">No PDF at hand? <button id="sample" type="button" class="link">Try the sample PDF</button>
+        (<a href="sample.pdf" target="_blank" rel="noopener">view the original</a>)</p>
 
       <fieldset class="options">
         <legend>Options</legend>
@@ -95,9 +96,16 @@
       </div>
       <div class="tabs" role="tablist">
         <button type="button" role="tab" class="tab active" data-view="preview">Preview</button>
+        <button type="button" role="tab" class="tab" data-view="original">Original PDF</button>
+        <button type="button" role="tab" class="tab" data-view="split">Side by side</button>
         <button type="button" role="tab" class="tab" data-view="source">Markdown</button>
       </div>
       <div class="view preview markdown-body"></div>
+      <div class="view original" hidden></div>
+      <div class="view split" hidden>
+        <div class="split-pdf"></div>
+        <div class="split-md markdown-body"></div>
+      </div>
       <pre class="view source" hidden></pre>
     </article>
   </template>

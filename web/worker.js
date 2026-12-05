@@ -50,6 +50,18 @@ def run(pdf_js, opts_json, md_name):
         "zip": base64.b64encode(res.to_zip(md_name)).decode() if res.assets else None,
     }
     return json.dumps(out)
+
+import pymupdf
+
+def render_pages(pdf_js, width):
+    """Render every page to a PNG (base64) about width CSS pixels wide, for comparison."""
+    doc = pymupdf.open(stream=pdf_js.to_bytes(), filetype="pdf")
+    pages = []
+    for page in doc:
+        zoom = min(3.0, max(0.5, width / page.rect.width))
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
+        pages.append(base64.b64encode(pix.tobytes("png")).decode())
+    return json.dumps(pages)
 `);
   postMessage({ type: "ready" });
   return py;
@@ -70,6 +82,11 @@ self.onmessage = async (e) => {
       const run = py.globals.get("run");
       const out = run(msg.bytes, JSON.stringify(msg.options), msg.mdName);
       run.destroy();
+      postMessage({ type: "result", id: msg.id, result: JSON.parse(out) });
+    } else if (msg.type === "render") {
+      const render = py.globals.get("render_pages");
+      const out = render(msg.bytes, msg.width);
+      render.destroy();
       postMessage({ type: "result", id: msg.id, result: JSON.parse(out) });
     }
   } catch (err) {
