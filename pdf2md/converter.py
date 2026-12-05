@@ -10,8 +10,11 @@ structure of a typical report PDF as Markdown:
 * shaded call-out boxes as block quotes, bullets, numbered lists;
 * pseudo-code / schema blocks as fenced code with indentation;
 * two-column lists (e.g. a contents page) as tables;
-* paragraphs split by page or column breaks joined back together;
-* running headers / footers / page numbers removed;
+* paragraphs split by page or column breaks joined back together, including
+  documents that store every line separately and CJK text wrapped mid-word;
+* enumerated lines (circled numbers, 1., 가., bullets) kept on their own lines;
+* running headers / footers / page numbers and drop-shadow duplicates removed;
+* Wingdings / Symbol font codes mapped to Unicode;
 * images extracted to an asset folder or embedded as base64 data URIs.
 
 The module depends only on PyMuPDF and the standard library so that it can
@@ -33,6 +36,59 @@ __all__ = ["Options", "Result", "convert", "convert_file"]
 WHITE = 0xFFFFFF
 BULLETS = "•▪●◦‣"
 _BULLET_RE = re.compile(rf"^\s*[{BULLETS}]\s*")
+
+# CJK scripts are written without spaces inside words and are usually wrapped mid-word.
+_CJK = "ᄀ-ᇿ぀-ヿ㄰-㆏㐀-䶿一-鿿가-힣豈-﫿"
+_CJK_END = re.compile(f"[{_CJK}]$")
+_CJK_START = re.compile(f"^[{_CJK}]")
+# A line starting with one of these begins a new item (unless the previous line was a full-width wrap).
+_ITEM_RE = re.compile(
+    "^\\s*(?:[①-⓿❶-➓㈀-㉟]"       # circled / parenthesised numbers & letters
+    "|\\(?\\d{1,2}[.)]\\s"                                     # 1.  1)  (1)
+    "|\\(?[가나다라마바사아자차카타파하][.)]\\s"  # 가. 나. … 하.
+    f"|[{BULLETS}※]"                                      # bullets, reference mark
+    "|[-–]\\s)")
+_NUM_ITEM_RE = re.compile(r"^(?:\d{1,2}\. |- )")             # Markdown list items
+
+# Pictograph fonts store symbols under single-byte codes; map the common ones to Unicode.
+_WINGDINGS = {
+    0x4A: "☺", 0x4C: "☹", 0x6C: "●", 0x6D: "❍", 0x6E: "■", 0x6F: "□", 0x71: "❑", 0x72: "❒",
+    0x73: "⬧", 0x74: "⧫", 0x75: "◆", 0x76: "❖", 0x77: "⬥", 0x78: "⌧", 0x7A: "⌘", 0x7B: "❀",
+    0x7C: "✿", 0x7D: "❝", 0x7E: "❞", 0x80: "⓪", 0x81: "①", 0x82: "②", 0x83: "③", 0x84: "④",
+    0x85: "⑤", 0x86: "⑥", 0x87: "⑦", 0x88: "⑧", 0x89: "⑨", 0x8A: "⑩", 0x8B: "⓿", 0x8C: "❶",
+    0x8D: "❷", 0x8E: "❸", 0x8F: "❹", 0x90: "❺", 0x91: "❻", 0x92: "❼", 0x93: "❽", 0x94: "❾",
+    0x95: "❿", 0x9E: "·", 0x9F: "•", 0xA0: "▪", 0xA1: "○", 0xA4: "◉", 0xA5: "◎", 0xA7: "▪",
+    0xA8: "◻", 0xAA: "✦", 0xAB: "★", 0xAC: "✶", 0xAD: "✴", 0xAE: "✹", 0xAF: "✵", 0xD8: "➢",
+    0xE8: "➔", 0xEF: "⇦", 0xF0: "⇨", 0xF1: "⇧", 0xF2: "⇩", 0xFB: "✗", 0xFC: "✓", 0xFD: "☒",
+    0xFE: "☑",
+}
+_SYMBOL = {
+    0x22: "∀", 0x24: "∃", 0x27: "∋", 0x2A: "∗", 0x2D: "−", 0x40: "≅",
+    0x41: "Α", 0x42: "Β", 0x43: "Χ", 0x44: "Δ", 0x45: "Ε", 0x46: "Φ", 0x47: "Γ", 0x48: "Η",
+    0x49: "Ι", 0x4B: "Κ", 0x4C: "Λ", 0x4D: "Μ", 0x4E: "Ν", 0x4F: "Ο", 0x50: "Π", 0x51: "Θ",
+    0x52: "Ρ", 0x53: "Σ", 0x54: "Τ", 0x55: "Υ", 0x57: "Ω", 0x58: "Ξ", 0x59: "Ψ", 0x5A: "Ζ",
+    0x5C: "∴", 0x5E: "⊥", 0x61: "α", 0x62: "β", 0x63: "χ", 0x64: "δ", 0x65: "ε", 0x66: "φ",
+    0x67: "γ", 0x68: "η", 0x69: "ι", 0x6B: "κ", 0x6C: "λ", 0x6D: "μ", 0x6E: "ν", 0x6F: "ο",
+    0x70: "π", 0x71: "θ", 0x72: "ρ", 0x73: "σ", 0x74: "τ", 0x75: "υ", 0x77: "ω", 0x78: "ξ",
+    0x79: "ψ", 0x7A: "ζ", 0x7E: "∼", 0xA3: "≤", 0xA5: "∞", 0xAB: "↔", 0xAC: "←", 0xAD: "↑",
+    0xAE: "→", 0xAF: "↓", 0xB0: "°", 0xB1: "±", 0xB3: "≥", 0xB4: "×", 0xB5: "∝", 0xB6: "∂",
+    0xB7: "•", 0xB8: "÷", 0xB9: "≠", 0xBA: "≡", 0xBB: "≈", 0xBC: "…", 0xC5: "⊕", 0xC6: "∅",
+    0xC7: "∩", 0xC8: "∪", 0xCC: "⊂", 0xCE: "∈", 0xD1: "∇", 0xD6: "√", 0xD7: "⋅", 0xD8: "¬",
+    0xD9: "∧", 0xDA: "∨", 0xDB: "⇔", 0xDC: "⇐", 0xDE: "⇒", 0xE5: "∑", 0xF2: "∫",
+}
+
+
+def map_symbol_font(font: str, text: str) -> str:
+    """Translate single-byte codes of Wingdings / Symbol fonts to the Unicode they depict.
+    Characters that were already extracted as proper Unicode are left alone."""
+    f = font.lower()
+    if re.search(r"wingdings(?![\s_-]*[23])", f):
+        table = _WINGDINGS
+    elif f.split("+")[-1].startswith("symbol"):
+        table = _SYMBOL
+    else:
+        return text
+    return "".join(table.get(ord(ch), ch) if ord(ch) < 0x100 else ch for ch in text)
 
 
 @dataclass
@@ -103,16 +159,33 @@ def _joins_without_space(prev: str) -> bool:
         or prev.endswith("—") or (prev.endswith("/") and not prev.endswith(" /"))
 
 
-def spans_to_md(lines, markup: bool = True) -> str:
-    """Join the spans of wrapped lines into one string with bold/italic markup."""
+def _wrap_sep(prev_text: str, next_text: str, midword_ok: bool) -> str:
+    """Separator for joining a wrapped line to the next one.
+
+    ``midword_ok`` says the previous line is a full-width wrap in a document that keeps
+    trailing spaces at word boundaries: then a missing space between two CJK characters
+    means the line was broken inside a word."""
+    prev = prev_text.rstrip()
+    if _joins_without_space(prev) or prev_text != prev:
+        return ""
+    if midword_ok and _CJK_END.search(prev) and _CJK_START.match(next_text.lstrip()):
+        return ""
+    return " "
+
+
+def spans_to_md(lines, markup: bool = True, midword=None) -> str:
+    """Join the spans of wrapped lines into one string with bold/italic markup.
+
+    ``midword(line)`` tells whether a line may end inside a CJK word (see _wrap_sep)."""
     runs: list[list[str]] = []
     for li, line in enumerate(lines):
         if li > 0 and runs:
             prev = runs[-1][0].rstrip()
+            ok = bool(midword and midword(lines[li - 1]))
             if _joins_without_space(prev):
                 runs[-1][0] = prev
             elif not runs[-1][0].endswith(" "):
-                runs[-1][0] += " "
+                runs[-1][0] += _wrap_sep(runs[-1][0], _line_text(line), ok)
         for sp in line["spans"]:
             t, s = sp["text"], _style(sp)
             if not t:
@@ -133,6 +206,7 @@ def spans_to_md(lines, markup: bool = True) -> str:
         trail = t[len(t.rstrip()):]
         m = {"B": "**", "I": "*", "BI": "***"}[s]
         out += f"{lead}{m}{t.strip()}{m}{trail}"
+    out = re.sub(r"<(?=[A-Za-z/!?])", r"\\<", out)       # PDF text that would read as an HTML tag
     return re.sub(r"[ \t]+", " ", out).strip()
 
 
@@ -142,13 +216,81 @@ def _esc_cell(t: str) -> str:
 
 # --------------------------------------------------------------------------- document analysis
 
+def _luminance(color: int) -> float:
+    r, g, b = (color >> 16) & 255, (color >> 8) & 255, color & 255
+    return 0.299 * r + 0.587 * g + 0.114 * b
+
+
 class _Doc:
     def __init__(self, doc: pymupdf.Document, opts: Options):
         self.doc = doc
         self.opts = opts
         self.pages = [p.get_text("dict", flags=pymupdf.TEXT_PRESERVE_IMAGES) for p in doc]
+        self._normalize()
         self.running = self._find_running() if opts.drop_running_text else set()
+        self._measure_pages()
         self._analyze_fonts()
+
+    # ---- clean-up of the extracted text, applied before anything else reads it
+    def _normalize(self):
+        for d in self.pages:
+            seen = collections.defaultdict(list)       # text -> [(block, line)]
+            drop = set()
+            for b in d["blocks"]:
+                if b["type"]:
+                    continue
+                for l in b["lines"]:
+                    for sp in l["spans"]:
+                        sp["text"] = map_symbol_font(sp["font"], sp["text"])
+                    t = _line_text(l).strip()
+                    if not t:
+                        continue
+                    # drop-shadow / double-struck text: the same line drawn twice, slightly offset
+                    for ob, ol in seen[t]:
+                        if id(ol) in drop:
+                            continue
+                        size = max(sp["size"] for sp in l["spans"])
+                        if abs(ol["bbox"][0] - l["bbox"][0]) <= max(2.5, 0.25 * size) \
+                                and abs(ol["bbox"][1] - l["bbox"][1]) <= max(2.5, 0.25 * size):
+                            ca, cb = ol["spans"][0]["color"], l["spans"][0]["color"]
+                            lighter = ol if _luminance(ca) > _luminance(cb) else l
+                            drop.add(id(lighter))
+                            if ca == cb:                         # same colour: faux bold
+                                for sp in (l if lighter is ol else ol)["spans"]:
+                                    sp["flags"] |= 16
+                            break
+                    seen[t].append((b, l))
+            if drop:
+                for b in d["blocks"]:
+                    if not b["type"]:
+                        b["lines"] = [l for l in b["lines"] if id(l) not in drop]
+                d["blocks"] = [b for b in d["blocks"] if b["type"] or b["lines"]]
+
+    def _measure_pages(self):
+        """Right edge of the text area per page, characters per page, and whether wrapped
+        lines keep their trailing space at word boundaries (needed for CJK joining)."""
+        self.right, self.page_chars = [], []
+        kept = total = 0
+        for page, d in zip(self.doc, self.pages):
+            lines = [l for b in d["blocks"] if not b["type"] for l in b["lines"]
+                     if _line_text(l).strip() and not self.is_running(page, l)]
+            self.right.append(max((l["bbox"][2] for l in lines), default=page.rect.width))
+            self.page_chars.append(sum(len(_line_text(l).strip()) for l in lines))
+            for a, b in zip(lines, lines[1:]):
+                size = max(sp["size"] for sp in a["spans"])
+                if self._is_full(len(self.right) - 1, a) and 0 <= b["bbox"][1] - a["bbox"][3] < size \
+                        and abs(b["bbox"][0] - a["bbox"][0]) < 3 * size:
+                    total += 1
+                    kept += _line_text(a) != _line_text(a).rstrip()
+        self.wrap_kept = total == 0 or kept / total >= 0.1
+
+    def _is_full(self, pno, line) -> bool:
+        size = max((sp["size"] for sp in line["spans"]), default=10)
+        return line["bbox"][2] >= self.right[pno] - 2 * size
+
+    def midword(self, pno):
+        """Callable telling whether a line on page ``pno`` may end inside a CJK word."""
+        return lambda line: self.wrap_kept and self._is_full(pno, line)
 
     def _find_running(self) -> set:
         n = len(self.doc)
@@ -199,30 +341,58 @@ class _Doc:
                 if b["type"]:
                     continue
                 for l in b["lines"]:
-                    sps = [sp for sp in l["spans"] if sp["text"].strip()]
-                    if sps and all(_is_bold(s) for s in sps):
-                        size = round(max(s["size"] for s in sps) * 2) / 2
-                        if size > self.body_size * 1.1:
-                            heads[size].add(pno)
-        sizes = sorted(heads, reverse=True)
-        self.levels: dict[float, int] = {}
-        title = sizes[0] if sizes and heads[sizes[0]] == {0} else None
-        lvl = 2 if title else 1
-        for s in sizes:
-            if s == title:
-                self.levels[s] = 1
-            elif title and heads[s] == {0}:
-                self.levels[s] = 0            # cover-page label: rendered bold
+                    size = self._heading_size([l])
+                    if size is not None:
+                        heads[size].add(pno)
+        # sizes within 10% of each other form one level, except sizes used only on page 1
+        clusters: list[list[float]] = []
+        for s in sorted(heads, reverse=True):
+            prev = clusters[-1] if clusters else None
+            if prev and prev[-1] / s <= 1.1 and heads[s] != {0} and heads[prev[-1]] != {0}:
+                prev.append(s)
             else:
-                self.levels[s] = min(lvl, 6)
+                clusters.append([s])
+        pages_of = [set().union(*(heads[s] for s in c)) for c in clusters]
+        self.levels: dict[float, int] = {}
+        title = 0 if clusters and pages_of[0] == {0} else None
+        self.title_size = clusters[0][0] if title is not None else None
+        lvl = 2 if title is not None else 1
+        for ci, c in enumerate(clusters):
+            if ci == title:
+                level = 1
+            elif title is not None and pages_of[ci] == {0}:
+                level = 0                     # cover-page label: rendered bold
+            else:
+                level = min(lvl, 6)
                 lvl += 1
+            for s in c:
+                self.levels[s] = level
+        # a cover page holds the title and little else
+        rest = sorted(self.page_chars[1:])
+        median = rest[len(rest) // 2] if rest else 0
+        self.has_cover = self.title_size is not None and bool(rest) and self.page_chars[0] < 0.4 * median
+
+    def _heading_size(self, lines):
+        """Rounded font size if the line(s) look like a heading, else None.
+        Bold text larger than the body counts; so does short, clearly larger, upright text
+        (some fonts have no bold weight)."""
+        sps = _nonblank_spans(lines)
+        if not sps:
+            return None
+        size = max(s["size"] for s in sps)
+        if size <= self.body_size * 1.1:
+            return None
+        if not all(_is_bold(s) for s in sps):
+            text = "".join(_line_text(l) for l in lines).strip()
+            if any(_is_italic(s) for s in sps) or size < self.body_size * 1.2 \
+                    or len(text) > 60 or re.search(r"[.,;:]$", text):
+                return None
+        return round(size * 2) / 2
 
     def heading_level(self, line_or_lines):
         lines = line_or_lines if isinstance(line_or_lines, list) else [line_or_lines]
-        sps = _nonblank_spans(lines)
-        if not sps or not all(_is_bold(s) for s in sps):
-            return None
-        return self.levels.get(round(max(s["size"] for s in sps) * 2) / 2)
+        size = self._heading_size(lines)
+        return None if size is None else self.levels.get(size)
 
 
 # --------------------------------------------------------------------------- tables
@@ -403,20 +573,68 @@ def _code_md(lines) -> str:
     return "\n".join(out)
 
 
-def _para_md(lines) -> str:
+def _para_md(lines, midword=None) -> str:
     lines = [l for l in lines if _line_text(l).strip()]
     first_bold = lines and all(_is_bold(sp) for sp in lines[0]["spans"] if sp["text"].strip())
     second_bold = len(lines) > 1 and all(_is_bold(sp) for sp in lines[1]["spans"] if sp["text"].strip())
     if len(lines) > 1 and first_bold and not second_bold:
-        text = spans_to_md(lines[:1]) + "\n" + spans_to_md(lines[1:])   # call-out title
+        text = spans_to_md(lines[:1]) + "\n" + spans_to_md(lines[1:], midword=midword)   # call-out title
     else:
-        text = spans_to_md(lines)
+        text = spans_to_md(lines, midword=midword)
     if re.match(rf"^(\*+)?\s*[{BULLETS}]", text):
         parts = [p.strip() for p in re.split(rf"\s*[{BULLETS}]\s*", text) if p.strip()]
         text = "\n".join("- " + p for p in parts)
     elif re.match(r"^1\. ", text) and re.search(r" 2\. [A-Z]", text):
         text = re.sub(r" (?=\d+\. [A-Z])", "\n", text)
     return text
+
+
+def _split_items(D: "_Doc", pno: int, lines):
+    """Split a block's lines where a line starts with an item marker (①, 1., 가., •, …) and the
+    previous line ended early. After a full-width line the marker is just a wrapped word."""
+    groups = [[lines[0]]]
+    for prev, line in zip(lines, lines[1:]):
+        if _ITEM_RE.match(_line_text(line)) and not D._is_full(pno, prev):
+            groups.append([line])
+        else:
+            groups[-1].append(line)
+    return groups
+
+
+def _merge_wrapped_blocks(D: "_Doc", pno: int, blocks, fills, regions):
+    """Some writers store every line as its own block. Re-join a block to the previous one when
+    the previous one ends with a full-width line and this one continues it directly below."""
+    def last(b):
+        return [l for l in b["lines"] if _line_text(l).strip()][-1]
+
+    def first(b):
+        return [l for l in b["lines"] if _line_text(l).strip()][0]
+
+    def boxes(b):
+        return frozenset(i for i, f in enumerate(fills) if _inside(b["bbox"], f))
+
+    out = []
+    for b in blocks:
+        prev = out[-1] if out else None
+        if b["type"] == 0 and prev is not None and prev["type"] == 0 \
+                and any(_line_text(l).strip() for l in b["lines"]) \
+                and any(_line_text(l).strip() for l in prev["lines"]) \
+                and not any(_center_in(x["bbox"], g) for x in (b, prev) for g in regions):
+            pl, nl = last(prev), first(b)
+            size = max(sp["size"] for sp in pl["spans"])
+            nsize = max(sp["size"] for sp in nl["spans"])
+            left = min(l["bbox"][0] for l in prev["lines"] if _line_text(l).strip())
+            ends_sentence = re.search(r"[.!?。！？][\"'”’)\]]*\s*$", _line_text(pl))
+            if D._is_full(pno, pl) and not ends_sentence and abs(size - nsize) < 0.6 \
+                    and 0 <= nl["bbox"][1] - pl["bbox"][3] < 0.8 * size \
+                    and abs(nl["bbox"][0] - left) <= 3 \
+                    and D.heading_level(pl) == D.heading_level(nl) and boxes(prev) == boxes(b):
+                bb = prev["bbox"]
+                out[-1] = dict(prev, lines=prev["lines"] + b["lines"],
+                               bbox=(min(bb[0], b["bbox"][0]), bb[1], max(bb[2], b["bbox"][2]), b["bbox"][3]))
+                continue
+        out.append(b)
+    return out
 
 
 # --------------------------------------------------------------------------- conversion
@@ -455,7 +673,8 @@ def convert(pdf_bytes: bytes, options: Options | None = None) -> Result:
                 fills.append(tuple(r))
 
         gap = max(30.0, D.body_size * 3)
-        for b in d["blocks"]:
+        midword = D.midword(pno)
+        for b in _merge_wrapped_blocks(D, pno, d["blocks"], fills, regions):
             bb = b["bbox"]
             if b["type"] == 1:
                 figno += 1
@@ -486,13 +705,28 @@ def convert(pdf_bytes: bytes, options: Options | None = None) -> Result:
             for lv, gl in groups:
                 y, x = gl[0]["bbox"][1], gl[0]["bbox"][0]
                 if lv is not None:
-                    items.append(dict(kind="heading", y=y, x=x, level=lv, text=spans_to_md(gl, markup=False),
-                                      callout=callout))
+                    items.append(dict(kind="heading", y=y, x=x, level=lv,
+                                      text=spans_to_md(gl, markup=False, midword=midword), callout=callout))
                 elif not callout and _looks_like_code(D, gl):
                     items.append(dict(kind="code", y=y, x=x, text=_code_md(gl)))
                 else:
-                    items.append(dict(kind="callout" if callout else "para", y=y, x=x, text=_para_md(gl),
-                                      y1=max(l["bbox"][3] for l in gl)))
+                    prev_item = None
+                    for part in _split_items(D, pno, gl):
+                        text = _para_md(part, midword)
+                        last = part[-1]
+                        # consecutive Markdown list items ("1." / "-") stay together as one list
+                        pm = prev_item and _NUM_ITEM_RE.match(prev_item["text"].split("\n")[-1])
+                        tm = _NUM_ITEM_RE.match(text)
+                        if pm and tm and (pm.group(0) == "- ") == (tm.group(0) == "- "):
+                            prev_item["text"] += "\n" + text
+                            prev_item.update(y1=last["bbox"][3], end_full=D._is_full(pno, last),
+                                             end_space=_line_text(last) != _line_text(last).rstrip())
+                            continue
+                        prev_item = dict(kind="callout" if callout else "para", y=part[0]["bbox"][1],
+                                         x=part[0]["bbox"][0], text=text, y1=last["bbox"][3],
+                                         end_full=D._is_full(pno, last),
+                                         end_space=_line_text(last) != _line_text(last).rstrip())
+                        items.append(prev_item)
 
         items.sort(key=lambda it: (round(it["y"]), it["x"]))
         if opts.page_markers:
@@ -551,18 +785,24 @@ def _postprocess(blocks, D: _Doc, opts: Options, res: Result):
             elif re.search(r"(?<!\*)\*$", a) and re.match(r"\*(?!\*)", c) and not re.search(r"[.!?:]\*$", a) \
                     and prev["page"] == b["page"]:
                 merged = a[:-1] + " " + c[1:]
+            elif prev.get("end_full") and _CJK_START.match(c) and not _ITEM_RE.match(c) \
+                    and re.search(f"[{_CJK},·、)\\]」』]$", a):
+                # CJK text continued in the next block or on the next page
+                sep = "" if (D.wrap_kept and not prev.get("end_space") and _CJK_END.search(a)) else " "
+                merged = a + sep + c
             elif prev["page"] == b["page"] and re.match(r"(\[\d+\]|\d+\.)\s", a) \
                     and not re.match(r"\[\d|\d+\.\s|[-#>|]", c) \
                     and 4 < b["x"] - prev["x"] < 40 and b["y"] - prev.get("y1", b["y"]) < D.body_size * 0.5:
                 merged = a + " " + c          # hanging-indent continuation (references, numbered items)
             if merged is not None:
                 prev["text"] = merged
-                prev["y1"] = b.get("y1", prev.get("y1"))
+                prev.update(y1=b.get("y1", prev.get("y1")), end_full=b.get("end_full"),
+                            end_space=b.get("end_space"))
                 continue
         out.append(b)
-    # cover page: page 1 holding the document title
+    # cover page: a sparse page 1 holding a title size used nowhere else
     for b in out:
-        b["cover"] = b.get("page") == 1 and any(x["kind"] == "heading" and x["level"] == 1 and x["page"] == 1 for x in out)
+        b["cover"] = D.has_cover and b.get("page") == 1
     return out
 
 
@@ -665,19 +905,27 @@ def verify(pdf_bytes: bytes, markdown: str, D: _Doc | None = None, omitted=()) -
     it is counted separately instead of being reported as missing."""
     if D is None:
         D = _Doc(pymupdf.open(stream=pdf_bytes, filetype="pdf"), Options())
-    pdf_words = []
-    for page, d in zip(D.doc, D.pages):
+    # Join the PDF's lines the way the converter joins wrapped lines, so that a CJK word split
+    # across a line break counts as one word on both sides (and a wrongly split one is caught).
+    text, prev, prev_pno = "", None, None
+    for pno, (page, d) in enumerate(zip(D.doc, D.pages)):
         for b in d["blocks"]:
             if b["type"]:
                 continue
             for l in b["lines"]:
-                if not D.is_running(page, l):
-                    pdf_words.append(_line_text(l))
-    a = _tokens(" ".join(pdf_words))
+                t = _line_text(l)
+                if not t.strip() or D.is_running(page, l):
+                    continue
+                if prev is not None:
+                    text += _wrap_sep(_line_text(prev), t, D.wrap_kept and D._is_full(prev_pno, prev))
+                text += t
+                prev, prev_pno = l, pno
+    # "*" is dropped on both sides: bold/italic markers may sit inside a word ("**ab**c").
+    a = _tokens(text.replace("*", ""))
     md = re.sub(r"<!--.*?-->", " ", markdown)
     md = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", md)
-    md = re.sub(r"<[^>]+>", " ", md)
-    b = _tokens(md)
+    md = re.sub(r"</?[A-Za-z][^>\n]*>", " ", md)        # only real HTML tags, not "<text in brackets>"
+    b = _tokens(md.replace("*", ""))
     om = _tokens(" ".join(omitted))
     missing, extra = a - (b + om), b - a
     return {

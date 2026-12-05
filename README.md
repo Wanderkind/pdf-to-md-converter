@@ -24,6 +24,11 @@ themes in the Appearance panel.
 | Two-column lists (e.g. contents) | Header-less table |
 | Pseudo-code / schema blocks | Fenced code blocks with indentation and blank lines kept |
 | Paragraphs broken by page or column breaks; wrapped reference entries | Joined back into one paragraph |
+| Documents that store every line separately (common in Korean word-processor exports) | Lines re-joined into paragraphs |
+| Korean / CJK text wrapped inside a word | Joined without a stray space (when the PDF keeps spaces at word-boundary wraps) |
+| Enumerated lines (①, 1., 가., bullets) inside one text block | Kept on their own lines |
+| Headings in a larger but non-bold font; drop-shadow duplicates | Headings; the shadow copy is dropped |
+| Wingdings / Symbol font characters | The Unicode symbols they depict (★, ✓, α, →, …) |
 | Running headers, footers, page numbers | Removed (detected as text repeated on most pages) |
 | Images | Extracted to `<name>_assets/` or embedded as base64; the caption becomes the alt text |
 | Page breaks | Hidden `<!-- Page N -->` comments (optional) |
