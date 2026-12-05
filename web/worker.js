@@ -11,14 +11,14 @@ importScripts(PYODIDE_URL + "pyodide.js");
 
 let pyReady = null;
 
-function status(text) {
-  postMessage({ type: "status", text });
+function status(key) {
+  postMessage({ type: "status", key });
 }
 
 async function init() {
-  status("Loading Python runtime…");
+  status("engine_runtime");
   const py = await loadPyodide({ indexURL: PYODIDE_URL });
-  status("Loading PDF engine (PyMuPDF)…");
+  status("engine_pymupdf");
   const [wheel, source] = await Promise.all([
     fetch(PYMUPDF_WHEEL).then((r) => {
       if (!r.ok) throw new Error("Could not download PyMuPDF (" + r.status + ")");
@@ -33,7 +33,7 @@ async function init() {
   py.FS.mkdirTree("/home/pyodide/pdf2md");
   py.FS.writeFile("/home/pyodide/pdf2md/__init__.py", "");
   py.FS.writeFile("/home/pyodide/pdf2md/converter.py", source);
-  status("Starting converter…");
+  status("engine_starting");
   await py.runPythonAsync(`
 import sys, base64, json
 sys.path.insert(0, "/home/pyodide")

@@ -9,24 +9,26 @@ const $ = (sel) => document.querySelector(sel);
 const engine = $("#engine");
 const engineText = $("#engine-text");
 
-function setEngine(state, text) {
+const { t, set: setText } = window.i18n;
+
+function setEngine(state, key, vars) {
   engine.className = "engine " + state;
-  engineText.textContent = text;
+  setText(engineText, key, vars);
 }
 
 worker.onmessage = (e) => {
   const m = e.data;
-  if (m.type === "status") setEngine("loading", m.text);
-  else if (m.type === "ready") setEngine("ready", "Converter ready");
+  if (m.type === "status") setEngine("loading", m.key);
+  else if (m.type === "ready") setEngine("ready", "engine_ready");
   else if (m.type === "result" || m.type === "error") {
-    if (m.type === "error" && m.id === undefined) setEngine("error", "Could not start the converter: " + m.message);
+    if (m.type === "error" && m.id === undefined) setEngine("error", "engine_failed", { msg: m.message });
     const p = pending.get(m.id);
     if (!p) return;
     pending.delete(m.id);
     m.type === "result" ? p.resolve(m.result) : p.reject(new Error(m.message));
   }
 };
-worker.onerror = (e) => setEngine("error", "Converter failed to load: " + (e.message || "unknown error"));
+worker.onerror = (e) => setEngine("error", "engine_failed", { msg: e.message || "unknown error" });
 worker.postMessage({ type: "init" });
 
 function options() {
@@ -90,25 +92,28 @@ function pdfPages(pages, name, url) {
   const wrap = document.createElement("div");
   wrap.className = "pdf-pages";
   pages.forEach((b64, i) => {
-    const img = Object.assign(document.createElement("img"), {
-      src: "data:image/png;base64," + b64, alt: `${name}, page ${i + 1}`, loading: "lazy",
-    });
-    const label = Object.assign(document.createElement("div"), { className: "page-label", textContent: `Page ${i + 1}` });
+    const img = Object.assign(document.createElement("img"), { src: "data:image/png;base64," + b64, loading: "lazy" });
+    img.dataset.i18nAlt = "page_alt";
+    img.dataset.i18nVars = JSON.stringify({ name, n: i + 1 });
+    img.alt = t("page_alt", { name, n: i + 1 });
+    const label = Object.assign(document.createElement("div"), { className: "page-label" });
+    setText(label, "page_n", { n: i + 1 });
     wrap.append(label, img);
   });
   const note = document.createElement("p");
   note.className = "pdf-note";
-  note.append(Object.assign(document.createElement("a"), {
-    href: url, target: "_blank", rel: "noopener", textContent: "Open the original PDF in a new tab",
-  }));
+  const link = Object.assign(document.createElement("a"), { href: url, target: "_blank", rel: "noopener" });
+  setText(link, "open_pdf");
+  note.append(link);
   return [note, wrap];
 }
 
 function addCard(name, bytes) {
   const node = $("#card-tpl").content.firstElementChild.cloneNode(true);
   node.querySelector(".name").textContent = name;
-  node.querySelector(".badge").textContent = "Converting…";
+  setText(node.querySelector(".badge"), "badge_busy");
   node.querySelector(".badge").className = "badge busy";
+  window.i18n.apply(node);
   $("#results").prepend(node);
   let pages = null;
   const views = ["preview", "original", "split", "source"];
@@ -121,13 +126,14 @@ function addCard(name, bytes) {
       const target = node.querySelector(view === "original" ? ".original" : ".split-pdf");
       if (target.dataset.filled) return;
       target.dataset.filled = "1";
-      target.textContent = "Rendering pages…";
+      setText(target, "rendering");
       try {
         pages = pages || renderPages(bytes);
         const url = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
         target.replaceChildren(...pdfPages(await pages, name, url));
+        delete target.dataset.i18n;
       } catch (err) {
-        target.textContent = "Could not render the PDF: " + err.message;
+        setText(target, "render_failed", { msg: err.message });
         delete target.dataset.filled;
         pages = null;
       }
@@ -140,21 +146,21 @@ function fillCard(node, name, r) {
   const stem = name.replace(/\.pdf$/i, "");
   const s = r.stats;
   const badge = node.querySelector(".badge");
-  badge.textContent = s.text_complete ? "Done" : "Check text";
+  setText(badge, s.text_complete ? "badge_done" : "badge_check");
   badge.className = "badge " + (s.text_complete ? "ok" : "warn");
-  node.querySelector(".stats").textContent =
-    `${s.pages} pages · ${s.tables} tables · ${s.images} images · ${s.md_words.toLocaleString()} words`;
+  setText(node.querySelector(".stats"), "stats",
+    { pages: s.pages, tables: s.tables, images: s.images, words: s.md_words });
   const check = node.querySelector(".check");
   if (s.text_complete) {
-    check.textContent = `Text check passed: all ${s.pdf_words.toLocaleString()} words of the PDF body are in the Markdown` +
-      (s.omitted_words ? ` (${s.omitted_words} words of repeated table headers merged).` : ".");
+    setText(check, s.omitted_words ? "check_ok_merged" : "check_ok", { n: s.pdf_words, m: s.omitted_words });
     check.className = "check ok";
   } else {
     const miss = Object.entries(s.missing).map(([w, n]) => (n > 1 ? `${w} ×${n}` : w)).join(", ");
-    check.textContent = "Some words were not found in the Markdown: " + miss;
+    setText(check, "check_missing", { list: miss });
     check.className = "check warn";
   }
-  if (r.warnings.length) check.textContent += " Warnings: " + r.warnings.join("; ");
+  const warn = node.querySelector(".warnings");
+  if (r.warnings.length) setText(warn, "check_warnings", { list: r.warnings.join("; ") });
 
   node.querySelector(".dl-md").onclick = () => download(r.markdown, stem + ".md", "text/markdown;charset=utf-8");
   const zipBtn = node.querySelector(".dl-zip");
@@ -164,16 +170,16 @@ function fillCard(node, name, r) {
   }
   node.querySelector(".copy").onclick = async (ev) => {
     await navigator.clipboard.writeText(r.markdown);
-    ev.target.textContent = "Copied";
-    setTimeout(() => (ev.target.textContent = "Copy Markdown"), 1500);
+    setText(ev.target, "copied");
+    setTimeout(() => setText(ev.target, "copy"), 1500);
   };
   node.querySelector(".source").textContent = r.markdown;
   const html = renderPreview(r.markdown, r.assets);
   const preview = node.querySelector(".preview");
   const splitMd = node.querySelector(".split-md");
   if (html === null) {
-    preview.textContent = "Preview unavailable (renderer did not load). Use the Markdown tab.";
-    splitMd.textContent = preview.textContent;
+    setText(preview, "preview_unavailable");
+    setText(splitMd, "preview_unavailable");
   } else {
     preview.innerHTML = html;
     splitMd.innerHTML = html;
@@ -187,9 +193,9 @@ async function handle(name, bytes) {
     fillCard(node, name, r);
   } catch (err) {
     const badge = node.querySelector(".badge");
-    badge.textContent = "Failed";
+    setText(badge, "badge_failed");
     badge.className = "badge err";
-    node.querySelector(".check").textContent = "Conversion failed: " + err.message;
+    setText(node.querySelector(".check"), "conv_failed", { msg: err.message });
     node.querySelector(".check").className = "check warn";
   }
 }
@@ -223,3 +229,10 @@ $("#sample").addEventListener("click", async () => {
   const res = await fetch("sample.pdf");
   handle("sample.pdf", new Uint8Array(await res.arrayBuffer()));
 });
+
+// Appearance panel: open beside the content on wide screens, collapsed on narrow ones.
+const appearance = $("#appearance");
+const narrow = window.matchMedia("(max-width: 1000px)");
+const syncAppearance = () => (appearance.open = !narrow.matches);
+syncAppearance();
+if (narrow.addEventListener) narrow.addEventListener("change", syncAppearance);

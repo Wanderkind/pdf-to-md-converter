@@ -7,6 +7,8 @@ rebuilds the visual structure and checks the result against the PDF.
 Python and PyMuPDF are compiled to WebAssembly (Pyodide), so PDFs are never uploaded anywhere.
 Each result can be compared with the original: the **Original PDF** and **Side by side** tabs show
 the PDF's pages (rendered in the browser) next to the Markdown preview. A sample PDF is built in.
+The interface is available in English and Korean (한국어), with Light / Dark / System colour
+themes in the Appearance panel.
 
 ## What it does automatically
 
