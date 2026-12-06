@@ -19,6 +19,9 @@ themes in the Appearance panel.
 | Cover page | Centred block, title lines merged into one `#` heading, small labels in bold |
 | Ruled / shaded tables | Pipe tables, rebuilt cell by cell from word positions (wrapped cells, split header cells, bold cells) |
 | Tables without vertical rules ("three-line" tables, shaded bands) | Found from horizontal rules and white-space columns even when PyMuPDF's table finder misses them (as the web engine does); in open tables a row starts where the first column has text, so wrapped cells stay in their row |
+| Tables with vertical rules only (e.g. parts lists with stacked vertical segments and one header rule) | Single pipe table with columns from the aligned vertical rules and the visible header row; separated spans inside cells are joined with spaces |
+| Text hidden under later opaque shapes or in invisible rendering mode | Excluded from the Markdown per character, excluded from the text check as its own category, and summarised in `stats["hidden_words"]` / `stats["hidden_pages"]` with one warning |
+| Same-baseline headings in mixed font sizes | Merged into a single heading using the more prominent level |
 | Header-less key/value tables | Table with an empty header row |
 | Table continued on the next page | One table when the repeated headers and column boundaries agree |
 | Shaded call-out boxes | Block quotes with the title on its own line |
@@ -33,7 +36,7 @@ themes in the Appearance panel.
 | Headings in a larger but non-bold font; drop-shadow duplicates | Headings; the shadow copy is dropped |
 | Wingdings / Symbol font characters | The Unicode symbols they depict (★, ✓, α, →, …) |
 | Running headers, footers, page numbers | Removed (detected as text repeated on most pages) |
-| Images | Extracted to `<name>_assets/` or embedded as base64; the caption becomes the alt text |
+| Images | Extracted to `<name>_assets/`, embedded as base64, or omitted completely (`--no-images`); the caption becomes the alt text |
 | Page breaks | Hidden `<!-- Page N -->` comments (optional) |
 
 Every conversion ends with a **text check**: the words of the PDF body are compared with the words
@@ -60,11 +63,13 @@ are counted separately.
 pip install -r requirements.txt
 python -m pdf2md report.pdf                    # writes report.md (+ report_assets/)
 python -m pdf2md report.pdf --embed-images     # single self-contained .md
+python -m pdf2md report.pdf --no-images        # omit all images (text only)
 python -m pdf2md a.pdf b.pdf --no-page-markers
 ```
 
-Options: `-o/--output`, `--embed-images`, `--asset-dir`, `--no-page-markers`,
-`--keep-split-tables`, `--keep-running-text`. The exit code is 1 if the text check finds missing words.
+Options: `-o/--output`, `--embed-images`, `--no-images` (mutually exclusive with `--embed-images`),
+`--asset-dir`, `--no-page-markers`, `--keep-split-tables`, `--keep-running-text`. The exit code is 1
+if the text check finds missing words.
 
 As a library:
 

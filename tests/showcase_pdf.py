@@ -280,6 +280,44 @@ def build() -> bytes:
     for i, s in enumerate(("가. 큰 상자는 아래 칸에 둔다", "나. 작은 상자는 위 칸에 둔다")):
         text(p, LEFT, 330 + i * 16, s, KR)
     text(p, LEFT, 380, "글꼴이 굵지 않아도 크게 쓰인 짧은 줄은 제목으로 인식합니다.", KR)
+
+    # ---- page 7: mixed-size heading, hidden text, vertical-rules-only table ------------
+    p = doc.new_page(width=W, height=H)
+    chrome(p, 7)
+    # Same-baseline mixed-size heading (17.5pt + 12.5pt -> merged into one ## heading)
+    text(p, LEFT, 80, "6.", "hebo", 17.5, ACCENT)
+    x_title = LEFT + pymupdf.get_text_length("6.", fontname="hebo", fontsize=17.5) + 4
+    text(p, x_title, 80, "Overlaid text and vertical-rule tables", "hebo", 12.5, ACCENT)
+
+    h3(p, 114, "6.1 Hidden text under opaque boxes")
+    text(p, LEFT, 136, "DRAFT: obsolete placeholder text hidden beneath a white patch.", size=BODY)
+    p.draw_rect(pymupdf.Rect(LEFT - 2, 122, RIGHT, 144), color=None, fill=(1, 1, 1), fill_opacity=1.0)
+    y = para(p, 136, "Replacement text drawn on top of an opaque white box is kept, while the "
+                     "covered layer underneath is skipped and counted in the summary.")
+
+    h3(p, y + 18, "6.2 Table with vertical rules only")
+    y += 34
+    vcols = [LEFT, 135, 185, 365, RIGHT]
+    rh = 16
+    p.draw_line((vcols[0], y + rh), (vcols[-1], y + rh), color=RULE, width=0.8)
+    vrows = [
+        (["Code"], ["Qty"], ["Item"], ["Location"]),
+        (["BX", "401"], ["2"], ["Cedar", "crate"], ["North", "aisle"]),
+        (["BX", "402"], ["5"], ["Map", "tube"], ["East", "rack"]),
+        (["BX", "403"], ["1"], ["Ledger", "binder"], ["South", "vault"]),
+    ]
+    for ri, row in enumerate(vrows):
+        top = y + ri * rh
+        bot = top + rh
+        for x in vcols:
+            p.draw_line((x, top), (x, bot), color=RULE, width=0.5)
+        for ci, parts in enumerate(row):
+            xx = vcols[ci] + 6
+            for pi, part in enumerate(parts):
+                font = "hebo" if ri == 0 else "helv"
+                text(p, xx, top + 12, part, font, 9, INK)
+                xx += pymupdf.get_text_length(part, fontname=font, fontsize=9) + 5
+
     doc.subset_fonts()
     return doc.tobytes(garbage=3, deflate=True)
 

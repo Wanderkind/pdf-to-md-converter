@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import base64
 import collections
+import inspect
 import io
 import re
 import unicodedata
@@ -33,6 +34,15 @@ from dataclasses import dataclass, field
 import pymupdf
 
 __all__ = ["Options", "Result", "convert", "convert_file"]
+
+# PyMuPDF 2.x enables its optional ONNX layout model inside find_tables() by default,
+# which is slow and changes results depending on whether pymupdf_layout is installed.
+_FIND_TABLES_KW = (
+    {"use_layout": False}
+    if hasattr(pymupdf, "table")
+    and "use_layout" in inspect.signature(pymupdf.table.find_tables).parameters
+    else {}
+)
 
 WHITE = 0xFFFFFF
 BULLETS = "•▪●◦‣"
@@ -95,10 +105,15 @@ def map_symbol_font(font: str, text: str) -> str:
 @dataclass
 class Options:
     embed_images: bool = False          # data URIs instead of an asset folder
+    remove_images: bool = False         # omit all images from the output
     asset_dir: str = "assets"           # folder name used for extracted images
     page_markers: bool = True           # <!-- Page N --> comments
     merge_split_tables: bool = True     # join a table continued on the next page
     drop_running_text: bool = True      # drop running headers/footers/page numbers
+
+    def __post_init__(self):
+        if self.embed_images and self.remove_images:
+            raise ValueError("embed_images and remove_images cannot both be True")
 
 
 @dataclass
@@ -133,8 +148,28 @@ def _style(sp) -> str:
     return ("B" if _is_bold(sp) else "") + ("I" if _is_italic(sp) else "")
 
 
+def _span_gap(prev_sp, sp) -> bool:
+    """True when two adjacent spans on one line have a visible horizontal gap."""
+    if prev_sp is None:
+        return False
+    pb, cb = prev_sp.get("bbox"), sp.get("bbox")
+    if not pb or not cb:
+        return False
+    size = min(prev_sp.get("size", 10), sp.get("size", 10))
+    return cb[0] - pb[2] > max(1.0, 0.15 * size)
+
+
 def _line_text(line) -> str:
-    return "".join(sp["text"] for sp in line["spans"])
+    parts, prev = [], None
+    for sp in line["spans"]:
+        t = sp["text"]
+        if not t:
+            continue
+        if parts and _span_gap(prev, sp) and not parts[-1][-1].isspace() and not t[0].isspace():
+            parts.append(" ")
+        parts.append(t)
+        prev = sp
+    return "".join(parts)
 
 
 def _nonblank_spans(lines):
@@ -251,17 +286,23 @@ def spans_to_md(lines, markup: bool = True, separator=None) -> str:
                 preceding = lines[li - 1]
                 runs[-1][0] += (separator(preceding, following) if separator
                                 else _wrap_sep(_line_text(preceding), following, False))
+        prev_sp = None
         for sp in line["spans"]:
             t, s = sp["text"], _style(sp)
             if not t:
                 continue
             if not t.strip() and runs:
                 runs[-1][0] += t
+                prev_sp = sp
                 continue
+            if prev_sp is not None and _span_gap(prev_sp, sp) and runs \
+                    and not runs[-1][0][-1:].isspace() and not t[0].isspace():
+                runs[-1][0] += " "
             if runs and runs[-1][1] == s:
                 runs[-1][0] += t
             else:
                 runs.append([t, s])
+            prev_sp = sp
     out = ""
     for t, s in runs:
         t = _escape_prose(t).replace("\u00ad", "")
@@ -286,11 +327,184 @@ def _luminance(color: int) -> float:
     return 0.299 * r + 0.587 * g + 0.114 * b
 
 
+def _opaque_cover_rects(drawings):
+    """Opaque axis-aligned filled rectangles as (seqno, rect) for hidden-text detection."""
+    out = []
+    for d in drawings:
+        if d.get("fill") is None:
+            continue
+        op = d.get("fill_opacity")
+        if op is not None and op < 0.99:
+            continue
+        items = d["items"]
+        if items and all(it[0] == "re" for it in items):
+            for it in items:
+                out.append((d["seqno"], it[1]))
+        elif len(items) in (3, 4) and all(it[0] == "l" for it in items):
+            if all(abs(it[1].x - it[2].x) <= 0.5 or abs(it[1].y - it[2].y) <= 0.5 for it in items):
+                out.append((d["seqno"], d["rect"]))
+    return out
+
+
+def _char_hidden(cb, rects, seqno, tol_x=0.5, tol_y=1.5) -> bool:
+    """True when an opaque rectangle painted later (higher seqno) fully covers the glyph."""
+    x0, y0, x1, y1 = cb
+    for fseq, r in rects:
+        if fseq > seqno and x0 >= r.x0 - tol_x and x1 <= r.x1 + tol_x \
+                and y0 >= r.y0 - tol_y and y1 <= r.y1 + tol_y:
+            return True
+    return False
+
+
+def _extract_visible_page(page, drawings):
+    """Extract a page's text dict with characters covered by later opaque shapes or drawn in
+    invisible rendering mode (render mode 3 / opacity 0) removed.
+
+    Returns (page_dict, words_or_none, hidden_lines, has_covered, has_invisible)."""
+    rects = _opaque_cover_rects(drawings)
+    hidden = collections.Counter()
+    has_covered = has_invisible = False
+    for tr in page.get_texttrace():
+        invis = tr.get("type") == 3 or (tr.get("opacity") is not None and tr["opacity"] == 0)
+        if not invis and not rects:
+            continue
+        seqno = tr["seqno"]
+        for u, _gid, orig, cb in tr["chars"]:
+            ch = chr(u)
+            if invis or _char_hidden(cb, rects, seqno):
+                hidden[(ch, round(orig[0], 1), round(orig[1], 1))] += 1
+                if ch.strip():
+                    if invis:
+                        has_invisible = True
+                    else:
+                        has_covered = True
+    if not (has_covered or has_invisible):
+        return page.get_text("dict", flags=pymupdf.TEXT_PRESERVE_IMAGES), None, [], False, False
+
+    raw = page.get_text("rawdict", flags=pymupdf.TEXT_PRESERVE_IMAGES)
+    hidden_lines = []
+    words = []
+    new_blocks = []
+    for bno, b in enumerate(raw["blocks"]):
+        if b["type"]:
+            new_blocks.append(b)
+            continue
+        new_lines = []
+        for lno, l in enumerate(b["lines"]):
+            new_spans = []
+            vis_chars = []
+            hid_parts = []
+            prev_hid_cb = None
+            for sp in l["spans"]:
+                size = sp.get("size", 10)
+                run_chars = []
+
+                def flush_run():
+                    if not run_chars:
+                        return
+                    x0 = min(c["bbox"][0] for c in run_chars)
+                    y0 = min(c["bbox"][1] for c in run_chars)
+                    x1 = max(c["bbox"][2] for c in run_chars)
+                    y1 = max(c["bbox"][3] for c in run_chars)
+                    nsp = {k: v for k, v in sp.items() if k != "chars"}
+                    nsp["text"] = "".join(c["c"] for c in run_chars)
+                    nsp["bbox"] = (x0, y0, x1, y1)
+                    new_spans.append(nsp)
+                    run_chars.clear()
+
+                for c in sp.get("chars", ()):
+                    ch = c["c"]
+                    key = (ch, round(c["origin"][0], 1), round(c["origin"][1], 1))
+                    if hidden[key] > 0:
+                        hidden[key] -= 1
+                        flush_run()
+                        cb = c["bbox"]
+                        if prev_hid_cb is not None and cb[0] - prev_hid_cb[2] > max(1.0, 0.15 * size) \
+                                and hid_parts and not hid_parts[-1].isspace() and not ch.isspace():
+                            hid_parts.append(" ")
+                        hid_parts.append(ch)
+                        prev_hid_cb = cb
+                    else:
+                        run_chars.append(c)
+                        vis_chars.append((c, size))
+                flush_run()
+
+            ht = "".join(hid_parts).strip()
+            if ht:
+                hidden_lines.append(ht)
+            if new_spans:
+                nl = dict(l, spans=new_spans, bbox=(
+                    min(s["bbox"][0] for s in new_spans),
+                    min(s["bbox"][1] for s in new_spans),
+                    max(s["bbox"][2] for s in new_spans),
+                    max(s["bbox"][3] for s in new_spans),
+                ))
+                new_lines.append(nl)
+                # Build word tuples matching page.get_text("words") from the visible chars
+                wchars, wno, prev_cb = [], 0, None
+                for c, size in vis_chars:
+                    ch = c["c"]
+                    cb = c["bbox"]
+                    gap = prev_cb is not None and cb[0] - prev_cb[2] > max(1.0, 0.15 * size)
+                    if ch.isspace() or gap:
+                        if wchars:
+                            words.append((
+                                min(x["bbox"][0] for x in wchars),
+                                min(x["bbox"][1] for x in wchars),
+                                max(x["bbox"][2] for x in wchars),
+                                max(x["bbox"][3] for x in wchars),
+                                "".join(x["c"] for x in wchars),
+                                bno, lno, wno,
+                            ))
+                            wno += 1
+                            wchars = []
+                        if ch.isspace():
+                            prev_cb = cb
+                            continue
+                    wchars.append(c)
+                    prev_cb = cb
+                if wchars:
+                    words.append((
+                        min(x["bbox"][0] for x in wchars),
+                        min(x["bbox"][1] for x in wchars),
+                        max(x["bbox"][2] for x in wchars),
+                        max(x["bbox"][3] for x in wchars),
+                        "".join(x["c"] for x in wchars),
+                        bno, lno, wno,
+                    ))
+        if new_lines:
+            nb = dict(b, lines=new_lines, bbox=(
+                min(l["bbox"][0] for l in new_lines),
+                min(l["bbox"][1] for l in new_lines),
+                max(l["bbox"][2] for l in new_lines),
+                max(l["bbox"][3] for l in new_lines),
+            ))
+            new_blocks.append(nb)
+    raw["blocks"] = new_blocks
+    return raw, words, hidden_lines, has_covered, has_invisible
+
+
 class _Doc:
     def __init__(self, doc: pymupdf.Document, opts: Options):
         self.doc = doc
         self.opts = opts
-        self.pages = [p.get_text("dict", flags=pymupdf.TEXT_PRESERVE_IMAGES) for p in doc]
+        self.drawings = [p.get_drawings() for p in doc]
+        self.pages = []
+        self.page_words = []
+        self.hidden_text = []
+        self.hidden_pages = set()
+        self.hidden_covered = False
+        self.hidden_invisible = False
+        for pno, (page, dr) in enumerate(zip(doc, self.drawings)):
+            d, words, hlines, hcov, hinv = _extract_visible_page(page, dr)
+            self.pages.append(d)
+            self.page_words.append(words)
+            if hlines:
+                self.hidden_text.extend(hlines)
+                if _tokens(" ".join(hlines)):
+                    self.hidden_pages.add(pno)
+            self.hidden_covered |= hcov
+            self.hidden_invisible |= hinv
         self._normalize()
         self._build_vocabulary()
         self.break_counts = collections.Counter()
@@ -299,6 +513,13 @@ class _Doc:
         self.column_edges = {}
         self._measure_pages()
         self._analyze_fonts()
+
+    def words(self, pno: int):
+        w = self.page_words[pno]
+        if w is None:
+            w = self.doc[pno].get_text("words")
+            self.page_words[pno] = w
+        return w
 
     # ---- clean-up of the extracted text, applied before anything else reads it
     def _normalize(self):
@@ -615,7 +836,7 @@ def _horizontal_rules(page, drawings):
                     continue
                 if r.height <= 2.5:
                     segs.append((r.x0, r.x1, (r.y0 + r.y1) / 2))
-                elif d.get("fill") is not None:
+                elif d.get("fill") is not None and min(d["fill"]) < 0.985:
                     segs += [(r.x0, r.x1, r.y0), (r.x0, r.x1, r.y1)]
     return segs
 
@@ -745,18 +966,125 @@ def _extract_detected_table(page, t, spans, D, warnings, rules=()):
     return _build_text_table(page, t.bbox, cols, spans, D, warnings, rules, adopt_right=True)
 
 
+def _vertical_rule_tables(drawings, words, taken):
+    """Tables drawn with aligned vertical rules (continuous or stacked row segments) and
+    no horizontal rules between body rows, such as parts lists.
+    Returns [(bbox, cell_rows_or_none, cols)]."""
+    raw_v = []
+    for d in drawings:
+        if d["type"] == "f":
+            continue
+        for it in d["items"]:
+            if it[0] != "l":
+                continue
+            a, b = it[1], it[2]
+            if abs(a.x - b.x) <= 1.0 and abs(a.y - b.y) >= 6.0:
+                y0, y1 = sorted((a.y, b.y))
+                raw_v.append(((a.x + b.x) / 2, y0, y1))
+    if len(raw_v) < 3:
+        return []
+    # Cluster vertical segments by x (tolerance 3pt) and merge touching segments into runs.
+    raw_v.sort(key=lambda s: (s[0], s[1]))
+    x_clusters = []
+    for x, y0, y1 in raw_v:
+        if x_clusters and x - x_clusters[-1][0] <= 3.0:
+            x_clusters[-1][1].append((x, y0, y1))
+            x_clusters[-1][0] = sum(s[0] for s in x_clusters[-1][1]) / len(x_clusters[-1][1])
+        else:
+            x_clusters.append([x, [(x, y0, y1)]])
+    runs = []                                      # (x, y0, y1, segment_ys)
+    for x, segs in x_clusters:
+        segs.sort(key=lambda s: s[1])
+        cy0, cy1, pts = segs[0][1], segs[0][2], [segs[0][1], segs[0][2]]
+        for _, y0, y1 in segs[1:]:
+            if y0 <= cy1 + 2.5:
+                cy1 = max(cy1, y1)
+                pts.extend((y0, y1))
+            else:
+                if cy1 - cy0 >= 18.0:
+                    runs.append((x, cy0, cy1, _merge_ys(pts, tol=1.5)))
+                cy0, cy1, pts = y0, y1, [y0, y1]
+        if cy1 - cy0 >= 18.0:
+            runs.append((x, cy0, cy1, _merge_ys(pts, tol=1.5)))
+    if len(runs) < 3:
+        return []
+    # Group vertical runs that share a vertical band into candidate tables.
+    runs.sort(key=lambda r: (r[1], r[0]))
+    groups = []                                    # [y0, y1, [runs]]
+    for r in runs:
+        _, y0, y1, _ = r
+        placed = False
+        for g in groups:
+            ov = min(y1, g[1]) - max(y0, g[0])
+            if ov >= 0.5 * min(y1 - y0, g[1] - g[0]) and ov >= 18.0:
+                g[2].append(r)
+                g[0] = min(g[0], y0)
+                g[1] = max(g[1], y1)
+                placed = True
+                break
+        if not placed:
+            groups.append([y0, y1, [r]])
+    found = []
+    for gy0, gy1, gruns in groups:
+        # Deduplicate close column edges (< 8pt) and require at least 3 edges (>= 2 columns).
+        gruns.sort(key=lambda r: r[0])
+        col_runs = []
+        for r in gruns:
+            if col_runs and r[0] - col_runs[-1][0] < 8.0:
+                if r[2] - r[1] > col_runs[-1][2] - col_runs[-1][1]:
+                    col_runs[-1] = r
+            else:
+                col_runs.append(r)
+        if len(col_runs) < 3:
+            continue
+        xs = [r[0] for r in col_runs]
+        y0 = min(r[1] for r in col_runs)
+        y1 = max(r[2] for r in col_runs)
+        bbox = (xs[0], y0, xs[-1], y1)
+        if any(_center_in(bbox, t) or _center_in(t, bbox) for t in taken):
+            continue
+        inside = [w for w in words
+                  if xs[0] - 2 <= (w[0] + w[2]) / 2 <= xs[-1] + 2
+                  and y0 - 2 <= (w[1] + w[3]) / 2 <= y1 + 2]
+        if not inside:
+            continue
+        used_cols = {max((i for i, c in enumerate(xs[:-1]) if c - 2 <= (w[0] + w[2]) / 2), default=0)
+                     for w in inside}
+        baselines = _merge_ys([(w[1] + w[3]) / 2 for w in inside], tol=4.0)
+        if len(used_cols) < 2 or len(baselines) < 2:
+            continue
+        # Check if stacked vertical segments define explicit row boundaries.
+        all_pts = sorted(pt for r in col_runs for pt in r[3])
+        pt_clusters = []
+        for pt in all_pts:
+            if pt_clusters and pt - pt_clusters[-1][-1] <= 2.0:
+                pt_clusters[-1].append(pt)
+            else:
+                pt_clusters.append([pt])
+        min_cols = max(3, (len(col_runs) + 1) // 2)
+        y_stops = [sum(c) / len(c) for c in pt_clusters if len(c) >= min_cols]
+        if len(y_stops) >= 3:
+            cell_rows = [[(xs[i], top, xs[i + 1], bot) for i in range(len(xs) - 1)]
+                         for top, bot in zip(y_stops, y_stops[1:])]
+            found.append(((xs[0], y_stops[0], xs[-1], y_stops[-1]), cell_rows, xs[:-1]))
+        else:
+            found.append((bbox, None, xs[:-1]))
+    return found
+
+
 def _build_text_table(page, bbox, cols, spans, D, warnings, rules=(), adopt_right=False):
     """Build Markdown rows for a table region from word positions and column left edges."""
     x0, y0, x1, y1 = bbox
     cols = list(cols)
+    page_words = D.words(page.number)
     # Unshaded/unruled columns are sometimes left out of the detected grid: adopt text
     # lines that sit directly to the right of the table on its rows as an extra column.
-    right = [w for w in page.get_text("words")
+    right = [w for w in page_words
              if x1 - 2 <= w[0] < x1 + 120 and y0 <= (w[1] + w[3]) / 2 <= y1] if adopt_right else []
     if right:
         cols.append(min(w[0] for w in right) - 2)
         x1 = max(x1, max(w[2] for w in right))
-    words = [w for w in page.get_text("words")
+    words = [w for w in page_words
              if w[2] > x0 and w[0] < x1 and w[3] > y0 + 1 and w[1] < y1 - 1]
     if not words:
         return None
@@ -780,7 +1108,8 @@ def _build_text_table(page, bbox, cols, spans, D, warnings, rules=(), adopt_righ
         ws.sort(key=lambda w: w[0])
         items.append((min(w[1] for w in ws), max(w[3] for w in ws), ci, ws))
     items.sort(key=lambda it: (it[0], it[2]))
-    rows = _table_rows(items, y0, y1, _separators(rules, x0, x1))
+    seps = _separators(rules, x0, x1)
+    rows = _table_rows(items, y0, y1, seps)
 
     def join(text, prev_words, current, col_right):
         last = prev_words[-1]
@@ -820,7 +1149,10 @@ def _build_text_table(page, bbox, cols, spans, D, warnings, rules=(), adopt_righ
             per_col[it[2]].append(it)
         grid.append([cell_text(per_col.get(i, []), i) for i in range(len(cols))])
     first = [c for c in grid[0] if c[0]]
-    header = bool(first) and len(grid) > 1 and all(c[1] or c[2] for c in first) \
+    internal_seps = [s for s in seps if y0 + 2 < s < y1 - 2]
+    row0_bot = max((it[1] for it in rows[0]), default=y0)
+    header_rule = len(internal_seps) == 1 and row0_bot - 2 <= internal_seps[0] <= row0_bot + 6
+    header = bool(first) and len(grid) > 1 and (all(c[1] or c[2] for c in first) or header_rule) \
         and len(first) >= max(1, len(cols) - 1)
     out_rows = []
     for ri, r in enumerate(grid):
@@ -875,14 +1207,14 @@ def _normalize_cells(cell_rows, sliver=15.0, spacer=8.0, snap=8.0):
     return out
 
 
-def _extract_table(page, bounds, cell_rows, spans, D, warnings):
+def _extract_table(page, bounds, cell_rows, spans, D, warnings, rules=()):
     """Rebuild a detected grid using the positions of its actual cells."""
     cell_rows = _normalize_cells(cell_rows)
     best = max(([cell for cell in row if cell] for row in cell_rows), key=len, default=[])
     if len(best) < 2:
         return None
     columns = tuple(sorted(cell[0] for cell in best)[1:])
-    words = [word for word in page.get_text("words") if _center_in(word, bounds)]
+    words = [word for word in D.words(page.number) if _center_in(word, bounds)]
     if not words:
         return None
 
@@ -936,8 +1268,12 @@ def _extract_table(page, bounds, cell_rows, spans, D, warnings):
     if not any(text for row in grid for text, _, _ in row):
         return None
     first = [cell for cell in grid[0] if cell[0]]
+    seps = _separators(rules, bounds[0], bounds[2])
+    internal_seps = [s for s in seps if bounds[1] + 2 < s < bounds[3] - 2]
+    row0_bot = max((c[3] for c in cell_rows[0] if c), default=bounds[1])
+    header_rule = len(internal_seps) == 1 and abs(internal_seps[0] - row0_bot) <= 3.5
     header = len(grid) > 1 and len(first) >= max(1, len(best) - 1) \
-        and all(bold or white for _, bold, white in first)
+        and (all(bold or white for _, bold, white in first) or header_rule)
     rows = []
     for row_index, row in enumerate(grid):
         cells = []
@@ -1146,6 +1482,41 @@ def _split_column_blocks(blocks, bands):
 
 # --------------------------------------------------------------------------- conversion
 
+def _merge_inline_headings(items):
+    """Merge adjacent headings on the same baseline (e.g. a number in 20pt followed by a
+    title in 14pt on one line) into a single heading using the more prominent level."""
+    out = []
+    for it in items:
+        if it["kind"] == "heading":
+            merged = False
+            for prev in out:
+                if prev["kind"] != "heading" or prev.get("callout") != it.get("callout"):
+                    continue
+                h_min = min(prev["y1"] - prev["y"], it["y1"] - it["y"])
+                ov = min(prev["y1"], it["y1"]) - max(prev["y"], it["y"])
+                if h_min <= 0 or ov < 0.5 * h_min:
+                    continue
+                left, right = (prev, it) if prev["x"] <= it["x"] else (it, prev)
+                if -2 <= right["x"] - left["x1"] <= 20:
+                    lv_a, lv_b = left["level"], right["level"]
+                    level = min(lv_a, lv_b) if (lv_a and lv_b) else max(lv_a, lv_b)
+                    prev["text"] = f"{left['text']} {right['text']}".strip()
+                    prev["level"] = level
+                    prev["x"] = min(prev["x"], it["x"])
+                    prev["y"] = min(prev["y"], it["y"])
+                    prev["x1"] = max(prev["x1"], it["x1"])
+                    prev["y1"] = max(prev["y1"], it["y1"])
+                    merged = True
+                    break
+            if merged:
+                continue
+        out.append(it)
+    return out
+
+
+_SPACING_MOD_RE = re.compile(r"[^\W\d_][\u02d8-\u02dd]|[\u02d8-\u02dd][^\W\d_]")
+
+
 def convert(pdf_bytes: bytes, options: Options | None = None) -> Result:
     opts = options or Options()
     doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
@@ -1153,31 +1524,42 @@ def convert(pdf_bytes: bytes, options: Options | None = None) -> Result:
     res = Result(markdown="")
     blocks: list[dict] = []          # rendered in order at the end
     figno = 0
+    removed_images = 0
 
     for pno, (page, d) in enumerate(zip(doc, D.pages)):
         items = []
         spans = [sp for b in d["blocks"] if not b["type"] for l in b["lines"] for sp in l["spans"]]
-        drawings = page.get_drawings()
+        drawings = D.drawings[pno]
         regions = []
         try:
-            found = page.find_tables().tables
+            found = page.find_tables(**_FIND_TABLES_KW).tables
         except Exception as e:  # pragma: no cover - defensive
             found = []
             res.warnings.append(f"page {pno + 1}: table detection failed ({e})")
         ruled = _ruled_grids(drawings)
+        rules = _horizontal_rules(page, drawings)
+        page_words = D.words(pno)
+        vruled = _vertical_rule_tables(drawings, page_words, [b for b, _ in ruled])
+        claimed = [b for b, _ in ruled] + [b for b, _, _ in vruled]
         detected = [t for t in found
                     if not any(_center_in(t.bbox, bounds) or _center_in(bounds, t.bbox)
-                               for bounds, _ in ruled)]
-        # explicit ruled grids use their drawn cells; other detected tables use text geometry;
-        # tables bounded only by horizontal rules or bands are found here when no detector did
-        rules = _horizontal_rules(page, drawings)
-        taken = [b for b, _ in ruled] + [t.bbox for t in detected]
-        fallback = _rule_bounded_tables(page, rules, page.get_text("words"), taken)
-        jobs = [(b, c, "ruled") for b, c in ruled] + [(t.bbox, t, "detected") for t in detected] \
+                               for bounds in claimed)]
+        # explicit ruled grids and vertical-rule tables use their drawn columns; other detected
+        # tables use text geometry; horizontal-rule tables are found here when no detector did
+        taken = claimed + [t.bbox for t in detected]
+        fallback = _rule_bounded_tables(page, rules, page_words, taken)
+        jobs = [(b, c, "ruled") for b, c in ruled] \
+            + [(b, (cells, cols), "vruled") for b, cells, cols in vruled] \
+            + [(t.bbox, t, "detected") for t in detected] \
             + [(b, c, "rules") for b, c in fallback]
         for bounds, data, kind in jobs:
             if kind == "ruled":
-                got = _extract_table(page, bounds, data, spans, D, res.warnings)
+                got = _extract_table(page, bounds, data, spans, D, res.warnings, rules)
+            elif kind == "vruled":
+                cells, cols = data
+                got = (_extract_table(page, bounds, cells, spans, D, res.warnings, rules)
+                       if cells is not None
+                       else _build_text_table(page, bounds, cols, spans, D, res.warnings, rules))
             elif kind == "detected":
                 got = _extract_detected_table(page, data, spans, D, res.warnings, rules)
             else:
@@ -1207,13 +1589,29 @@ def convert(pdf_bytes: bytes, options: Options | None = None) -> Result:
         for b in _merge_wrapped_blocks(D, pno, page_blocks, fills, regions):
             bb = b["bbox"]
             if b["type"] == 1:
+                if opts.remove_images:
+                    removed_images += 1
+                    continue
                 figno += 1
                 ext = b.get("ext", "png")
                 items.append(dict(kind="image", y=bb[1], x=bb[0], n=figno, ext=ext, data=b["image"], page=pno + 1))
                 continue
-            lines = [l for l in b["lines"]
-                     if _line_text(l).strip() and not D.is_running(page, l)
-                     and not any(_center_in(l["bbox"], g) for g in regions)]
+            lines = []
+            for l in b["lines"]:
+                if not _line_text(l).strip() or D.is_running(page, l):
+                    continue
+                if any(_center_in(l["bbox"], g) for g in regions):
+                    kept_sps = [sp for sp in l["spans"]
+                                if sp["text"].strip() and not any(_center_in(sp["bbox"], g) for g in regions)]
+                    if not kept_sps:
+                        continue
+                    l = dict(l, spans=kept_sps, bbox=(
+                        min(s["bbox"][0] for s in kept_sps),
+                        min(s["bbox"][1] for s in kept_sps),
+                        max(s["bbox"][2] for s in kept_sps),
+                        max(s["bbox"][3] for s in kept_sps),
+                    ))
+                lines.append(l)
             if not lines:
                 continue
             callout = any(_inside(bb, f) for f in fills)
@@ -1235,7 +1633,10 @@ def convert(pdf_bytes: bytes, options: Options | None = None) -> Result:
             for lv, gl in groups:
                 y, x = gl[0]["bbox"][1], gl[0]["bbox"][0]
                 if lv is not None:
-                    items.append(dict(kind="heading", y=y, x=x, level=lv,
+                    items.append(dict(kind="heading", y=y, x=x,
+                                       x1=max(l["bbox"][2] for l in gl),
+                                       y1=max(l["bbox"][3] for l in gl),
+                                       level=lv,
                                        text=spans_to_md(gl, markup=False, separator=separator), callout=callout))
                 elif not callout and _looks_like_code(D, gl):
                     items.append(dict(kind="code", y=y, x=x, text=_code_md(gl)))
@@ -1261,6 +1662,23 @@ def convert(pdf_bytes: bytes, options: Options | None = None) -> Result:
                                          end_space=_line_text(last) != _line_text(last).rstrip())
                         items.append(prev_item)
 
+        # Warn if the visible PDF text layer contains a standalone spacing modifier inside a word.
+        for b in d["blocks"]:
+            if b["type"]:
+                continue
+            for l in b["lines"]:
+                lt = _line_text(l)
+                m = _SPACING_MOD_RE.search(lt)
+                if m:
+                    word = next((w for w in lt.split() if m.group(0) in w), m.group(0))
+                    res.warnings.append(
+                        f"page {pno + 1}: unusual spacing modifier in PDF text layer ({word!r}); kept as printed")
+                    break
+            else:
+                continue
+            break
+
+        items = _merge_inline_headings(items)
         items.sort(key=lambda it: (round(it["y"]), it["x"]))
         for top, bottom, gutter in bands:
             positions = [i for i, item in enumerate(items) if top <= item["y"] < bottom]
@@ -1282,8 +1700,21 @@ def convert(pdf_bytes: bytes, options: Options | None = None) -> Result:
     res.stats = verify(pdf_bytes, res.markdown, D, omitted=res.omitted)
     res.stats["pages"] = len(doc)
     res.stats["images"] = figno
+    res.stats["removed_images"] = removed_images
     res.stats["tables"] = sum(1 for b in blocks if b["kind"] == "table")
     res.stats["line_breaks"] = dict(D.break_counts)
+    hw = res.stats["hidden_words"]
+    hp = res.stats["hidden_pages"]
+    if hw:
+        w_lbl = "word" if hw == 1 else "words"
+        p_lbl = "page" if hp == 1 else "pages"
+        if D.hidden_covered and D.hidden_invisible:
+            how = "covered by opaque shapes or invisible"
+        elif D.hidden_invisible:
+            how = "in invisible rendering mode"
+        else:
+            how = "covered by opaque shapes"
+        res.warnings.insert(0, f"skipped {hw} hidden {w_lbl} {how} across {hp} {p_lbl}")
     return res
 
 
@@ -1513,9 +1944,12 @@ def verify(pdf_bytes: bytes, markdown: str, D: _Doc | None = None, omitted=()) -
     md = re.sub(r"\\([\\*<>\[\]&\x60|])", r"\1", md)
     b = _tokens(md.replace("*", ""))
     om = _tokens(" ".join(omitted))
+    hid = _tokens(" ".join(D.hidden_text))
     missing, extra = a - (b + om), b - a
     return {
         "omitted_words": sum(om.values()),
+        "hidden_words": sum(hid.values()),
+        "hidden_pages": len(D.hidden_pages),
         "pdf_words": sum(a.values()),
         "md_words": sum(b.values()),
         "missing": dict(missing.most_common(50)),

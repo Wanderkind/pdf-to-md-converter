@@ -38,8 +38,10 @@ worker.onerror = (e) => setEngine("error", "engine_failed", { msg: e.message || 
 worker.postMessage({ type: "init" });
 
 function options() {
+  const imgMode = document.querySelector('input[name="images"]:checked').value;
   return {
-    embed_images: document.querySelector('input[name="images"]:checked').value === "embed",
+    embed_images: imgMode === "embed",
+    remove_images: imgMode === "none",
     page_markers: $("#opt-markers").checked,
     merge_split_tables: $("#opt-merge").checked,
     drop_running_text: $("#opt-running").checked,
@@ -154,8 +156,13 @@ function fillCard(node, name, r) {
   const badge = node.querySelector(".badge");
   setText(badge, s.text_complete ? "badge_done" : "badge_check");
   badge.className = "badge " + (s.text_complete ? "ok" : "warn");
-  setText(node.querySelector(".stats"), "stats",
-    { pages: s.pages, tables: s.tables, images: s.images, words: s.md_words });
+  if (s.removed_images) {
+    setText(node.querySelector(".stats"), "stats_no_images",
+      { pages: s.pages, tables: s.tables, removed: s.removed_images, words: s.md_words });
+  } else {
+    setText(node.querySelector(".stats"), "stats",
+      { pages: s.pages, tables: s.tables, images: s.images, words: s.md_words });
+  }
   const check = node.querySelector(".check");
   if (s.text_complete) {
     setText(check, s.omitted_words ? "check_ok_merged" : "check_ok", { n: s.pdf_words, m: s.omitted_words });
@@ -165,9 +172,14 @@ function fillCard(node, name, r) {
     setText(check, "check_missing", { list: miss });
     check.className = "check warn";
   }
-  // How line breaks the layout could not decide were handled, and the converter's warnings
+  // Hidden text skipped, line breaks the layout could not decide, and the converter's warnings
   const warn = node.querySelector(".warnings");
   warn.replaceChildren();
+  if (s.hidden_words) {
+    const p = document.createElement("p");
+    setText(p, "hidden_summary", { words: s.hidden_words, pages: s.hidden_pages });
+    warn.append(p);
+  }
   const lb = s.line_breaks || {};
   const joined = (lb.joined_by_document_vocabulary || 0) + (lb.hyphen_removed_by_document_vocabulary || 0);
   const apart = (lb.space_kept_by_document_vocabulary || 0) + (lb.hyphen_kept_by_document_vocabulary || 0);

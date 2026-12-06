@@ -11,7 +11,9 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="pdf2md", description="Convert PDFs to layout-preserving Markdown.")
     p.add_argument("pdf", nargs="+", help="input PDF file(s)")
     p.add_argument("-o", "--output", help="output .md path (single input only); default: next to the PDF")
-    p.add_argument("--embed-images", action="store_true", help="embed images as base64 data URIs")
+    img = p.add_mutually_exclusive_group()
+    img.add_argument("--embed-images", action="store_true", help="embed images as base64 data URIs")
+    img.add_argument("--no-images", action="store_true", help="omit all images from the output")
     p.add_argument("--asset-dir", help="image folder name (default: <name>_assets)")
     p.add_argument("--no-page-markers", action="store_true", help="omit <!-- Page N --> comments")
     p.add_argument("--keep-split-tables", action="store_true", help="do not merge tables continued across pages")
@@ -26,6 +28,7 @@ def main(argv=None) -> int:
         stem = os.path.splitext(os.path.basename(out))[0]
         opts = Options(
             embed_images=a.embed_images,
+            remove_images=a.no_images,
             asset_dir=a.asset_dir or f"{stem}_assets",
             page_markers=not a.no_page_markers,
             merge_split_tables=not a.keep_split_tables,
@@ -42,7 +45,8 @@ def main(argv=None) -> int:
                 f.write(data)
         s = res.stats
         check = "complete" if s["text_complete"] else f"MISSING {sum(s['missing'].values())} words: {list(s['missing'])[:10]}"
-        print(f"{pdf} -> {out}  pages={s['pages']} tables={s['tables']} images={s['images']} "
+        imgs = f"{s['removed_images']}(removed)" if s.get("removed_images") else str(s["images"])
+        print(f"{pdf} -> {out}  pages={s['pages']} tables={s['tables']} images={imgs} "
               f"words pdf={s['pdf_words']} md={s['md_words']} text {check}")
         for w in res.warnings:
             print("  warning:", w, file=sys.stderr)
