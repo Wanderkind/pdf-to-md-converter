@@ -18,6 +18,7 @@ themes in the Appearance panel.
 | Font-size hierarchy | `#` … `######` headings, ranked from the sizes used in the document |
 | Cover page | Centred block, title lines merged into one `#` heading, small labels in bold |
 | Ruled / shaded tables | Pipe tables, rebuilt cell by cell from word positions (wrapped cells, split header cells, bold cells) |
+| Tables without vertical rules ("three-line" tables, shaded bands) | Found from horizontal rules and white-space columns even when PyMuPDF's table finder misses them (as the web engine does); in open tables a row starts where the first column has text, so wrapped cells stay in their row |
 | Header-less key/value tables | Table with an empty header row |
 | Table continued on the next page | One table when the repeated headers and column boundaries agree |
 | Shaded call-out boxes | Block quotes with the title on its own line |

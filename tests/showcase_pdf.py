@@ -221,6 +221,20 @@ def build() -> bytes:
         ("Place", ["Room and shelf, ", "written as one string"], ["East wing, ", "shelf 3"]),
         ("Weight", "Kilograms, rounded to one decimal", "12.5"),
     ], stripes=True)
+    h3(p, y + 34, "2.3 Three-line table")
+    y += 50
+    for ry, w in ((y, 1.0), (y + 20, 0.5)):
+        p.draw_line((LEFT, ry), (RIGHT, ry), color=INK, width=w)
+    for x, s in zip((LEFT + 6, 230, 400), ("Room", "Boxes", "Condition")):
+        text(p, x, y + 14, s, "hebo", 9)
+    survey = [("North hall", "128", "Dry, labelled"), ("East wing", "64", "Two boxes damaged"),
+              ("Basement", "212", "Damp corner; boxes"), ("", "", "moved to shelf 4"), ("Annex", "37", "Good")]
+    for i, row in enumerate(survey):
+        for x, s in zip((LEFT + 6, 230, 400), row):
+            if s:
+                text(p, x, y + 35 + i * 14, s, size=9)
+    y += 35 + len(survey) * 14 - 6
+    p.draw_line((LEFT, y), (RIGHT, y), color=INK, width=1.0)
     y += 44
     h2(p, y, "3. Lists in columns and code")
     h3(p, y + 30, "3.1 Two-column list")

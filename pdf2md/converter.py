@@ -599,20 +599,160 @@ def _ruled_grids(drawings):
     return grids
 
 
-def _extract_detected_table(page, t, spans, D, warnings):
+def _horizontal_rules(page, drawings):
+    """Horizontal rules as (x0, x1, y): drawn lines, hairline rectangles, and the top and
+    bottom edges of filled bands (shaded table rows)."""
+    segs = []
+    for d in drawings:
+        for it in d["items"]:
+            if it[0] == "l":
+                a, b = it[1], it[2]
+                if abs(a.y - b.y) < 0.8 and abs(a.x - b.x) >= 40:
+                    segs.append((min(a.x, b.x), max(a.x, b.x), (a.y + b.y) / 2))
+            elif it[0] == "re":
+                r = it[1]
+                if r.width < 40 or r.height > 0.8 * page.rect.height:
+                    continue
+                if r.height <= 2.5:
+                    segs.append((r.x0, r.x1, (r.y0 + r.y1) / 2))
+                elif d.get("fill") is not None:
+                    segs += [(r.x0, r.x1, r.y0), (r.x0, r.x1, r.y1)]
+    return segs
+
+
+def _merge_ys(ys, tol=1.5):
+    out = []
+    for y in sorted(ys):
+        if not out or y - out[-1] > tol:
+            out.append(y)
+    return out
+
+
+def _separators(rules, x0, x1):
+    """y positions of rules or band edges inside x0..x1. Tables often shade or rule each cell
+    separately, so any edge at least 40pt wide within the table counts."""
+    return _merge_ys(y for a, b, y in rules if min(b, x1) - max(a, x0) >= 40)
+
+
+def _gap_columns(words, min_gap=10.0):
+    """Left edges of text columns: runs of words separated by vertical white space that no
+    line crosses. Prose lines run across any such gap, so prose yields a single column."""
+    spans = sorted((w[0], w[2]) for w in words)
+    cols, right = [], None
+    for a, b in spans:
+        if right is None or a - right >= min_gap:
+            cols.append(a)
+            right = b
+        else:
+            right = max(right, b)
+    return cols
+
+
+def _rule_bounded_tables(page, rules, words, taken):
+    """Tables that no detector found: text bounded by at least three full-width horizontal
+    rules or band edges (e.g. a "three-line" table: top rule, header rule, bottom rule), laid
+    out in columns separated by white space. Returns [(bbox, column left edges)]."""
+    groups = []
+    for a, b, y in rules:
+        if b - a < 120:
+            continue
+        # rules that belong to a table already found (e.g. one directly above) are not reused
+        if any(t[1] - 2 <= y <= t[3] + 2 and min(b, t[2]) - max(a, t[0]) > 0 for t in taken):
+            continue
+        for g in groups:
+            if abs(g[0] - a) <= 6 and abs(g[1] - b) <= 6:
+                g[2].append(y)
+                break
+        else:
+            groups.append([a, b, [y]])
+    found = []
+    for x0, x1, ys in groups:
+        ys = _merge_ys(ys)
+        run = [ys[0]]
+        for y in ys[1:] + [None]:
+            if y is not None and y - run[-1] <= 250:
+                run.append(y)
+                continue
+            if len(run) >= 3:
+                bbox = (x0, run[0], x1, run[-1])
+                if not any(_center_in(bbox, t) or _center_in(t, bbox) for t in taken):
+                    inside = [w for w in words if x0 - 2 <= (w[0] + w[2]) / 2 <= x1 + 2
+                              and run[0] < (w[1] + w[3]) / 2 < run[-1]]
+                    cols = _gap_columns(inside)
+                    lines_per_col = [len({round((w[1] + w[3]) / 2) for w in inside
+                                          if c - 1 <= w[0] < (cols[i + 1] - 1 if i + 1 < len(cols) else 1e9)})
+                                     for i, c in enumerate(cols)]
+                    if len(cols) >= 2 and min(lines_per_col) >= 2:
+                        found.append((bbox, cols))
+            run = [y] if y is not None else []
+    return found
+
+
+def _table_rows(items, y0, y1, seps):
+    """Group a table's visual lines (y0, y1, column, words) into rows.
+
+    Banded tables (a rule or shaded band between rows) keep touching lines together. Open
+    tables (at most one internal rule, e.g. under the header) have no geometry between rows,
+    so a row starts where a line has text in the first column and in another column; a line
+    without that (a wrapped cell) continues the row above."""
+    internal = [s for s in seps if y0 + 2 < s < y1 - 2]
+    if len(internal) >= 2:
+        rows, cur, cur_y1 = [], [], None
+        for it in items:
+            if cur and it[0] > cur_y1 + 3:
+                rows.append(cur)
+                cur = []
+            cur.append(it)
+            cur_y1 = it[1] if len(cur) == 1 else max(cur_y1, it[1])
+        if cur:
+            rows.append(cur)
+        return rows
+    bands = collections.defaultdict(list)
+    for it in items:
+        bands[sum(s <= (it[0] + it[1]) / 2 for s in internal)].append(it)
+    rows = []
+    for band, band_items in sorted(bands.items()):
+        baselines = []                                  # items sharing a line across columns
+        for it in sorted(band_items, key=lambda it: ((it[0] + it[1]) / 2, it[2])):
+            mid = (it[0] + it[1]) / 2
+            if baselines and abs(mid - baselines[-1][0]) <= 3:
+                baselines[-1][1].append(it)
+            else:
+                baselines.append([mid, [it]])
+        cur = []
+        for _, line in baselines:
+            cols_here = {it[2] for it in line}
+            header_band = internal and band == 0
+            anchor = 0 in cols_here and len(cols_here) >= 2 and any(it[2] == 0 for it in cur)
+            if cur and anchor and not header_band:
+                rows.append(cur)
+                cur = []
+            cur += line
+        if cur:
+            rows.append(cur)
+    return rows
+
+
+def _extract_detected_table(page, t, spans, D, warnings, rules=()):
     """Rebuild a table found by the generic detector (shaded or partly ruled tables) from word
     positions: columns from the detector, rows from the text lines themselves. Detector cell
     grids for shaded tables contain sliver cells and spacer rows, so they are not used directly.
     Returns (rows, header, region, columns) or None."""
-    x0, y0, x1, y1 = t.bbox
     best = max(([c for c in r.cells if c and c[2] - c[0] > 15] for r in t.rows), key=len, default=[])
     cols = sorted(c[0] for c in best)
     if len(cols) < 2:
         return None          # a single shaded box is a call-out, not a table
+    return _build_text_table(page, t.bbox, cols, spans, D, warnings, rules, adopt_right=True)
+
+
+def _build_text_table(page, bbox, cols, spans, D, warnings, rules=(), adopt_right=False):
+    """Build Markdown rows for a table region from word positions and column left edges."""
+    x0, y0, x1, y1 = bbox
+    cols = list(cols)
     # Unshaded/unruled columns are sometimes left out of the detected grid: adopt text
     # lines that sit directly to the right of the table on its rows as an extra column.
     right = [w for w in page.get_text("words")
-             if x1 - 2 <= w[0] < x1 + 120 and y0 <= (w[1] + w[3]) / 2 <= y1]
+             if x1 - 2 <= w[0] < x1 + 120 and y0 <= (w[1] + w[3]) / 2 <= y1] if adopt_right else []
     if right:
         cols.append(min(w[0] for w in right) - 2)
         x1 = max(x1, max(w[2] for w in right))
@@ -640,15 +780,7 @@ def _extract_detected_table(page, t, spans, D, warnings):
         ws.sort(key=lambda w: w[0])
         items.append((min(w[1] for w in ws), max(w[3] for w in ws), ci, ws))
     items.sort(key=lambda it: (it[0], it[2]))
-    rows, cur, cur_y1 = [], [], None                  # rows = clusters of touching lines
-    for it in items:
-        if cur and it[0] > cur_y1 + 3:
-            rows.append(cur)
-            cur = []
-        cur.append(it)
-        cur_y1 = it[1] if len(cur) == 1 else max(cur_y1, it[1])
-    if cur:
-        rows.append(cur)
+    rows = _table_rows(items, y0, y1, _separators(rules, x0, x1))
 
     def join(text, prev_words, current, col_right):
         last = prev_words[-1]
@@ -1036,10 +1168,20 @@ def convert(pdf_bytes: bytes, options: Options | None = None) -> Result:
         detected = [t for t in found
                     if not any(_center_in(t.bbox, bounds) or _center_in(bounds, t.bbox)
                                for bounds, _ in ruled)]
-        # explicit ruled grids use their drawn cells; other detected tables use text geometry
-        for bounds, cells, table in [(b, c, None) for b, c in ruled] + [(t.bbox, None, t) for t in detected]:
-            got = (_extract_table(page, bounds, cells, spans, D, res.warnings) if table is None
-                   else _extract_detected_table(page, table, spans, D, res.warnings))
+        # explicit ruled grids use their drawn cells; other detected tables use text geometry;
+        # tables bounded only by horizontal rules or bands are found here when no detector did
+        rules = _horizontal_rules(page, drawings)
+        taken = [b for b, _ in ruled] + [t.bbox for t in detected]
+        fallback = _rule_bounded_tables(page, rules, page.get_text("words"), taken)
+        jobs = [(b, c, "ruled") for b, c in ruled] + [(t.bbox, t, "detected") for t in detected] \
+            + [(b, c, "rules") for b, c in fallback]
+        for bounds, data, kind in jobs:
+            if kind == "ruled":
+                got = _extract_table(page, bounds, data, spans, D, res.warnings)
+            elif kind == "detected":
+                got = _extract_detected_table(page, data, spans, D, res.warnings, rules)
+            else:
+                got = _build_text_table(page, bounds, data, spans, D, res.warnings, rules)
             if not got:
                 continue
             rows, header, region, columns = got
