@@ -27,9 +27,8 @@ class Showcase(unittest.TestCase):
 
     def test_clean_conversion(self):
         self.assertTrue(self.res.stats["text_complete"], self.res.stats["missing"])
-        self.assertEqual(len(self.res.warnings), 1)
-        self.assertIn("hidden words", self.res.warnings[0])
-        self.assertGreater(self.res.stats["hidden_words"], 0)
+        self.assertEqual(self.res.warnings, [])          # hidden text is reported via the stats
+        self.assertEqual(self.res.stats["hidden_words"], 9)
         self.assertEqual(self.res.stats["hidden_pages"], 1)
         self.assertEqual(self.res.stats["line_breaks"], {"hyphen_removed_by_document_vocabulary": 1,
                                                          "hyphen_kept_by_document_vocabulary": 1})

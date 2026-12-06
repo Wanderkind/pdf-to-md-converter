@@ -356,30 +356,44 @@ def _char_hidden(cb, rects, seqno, tol_x=0.5, tol_y=1.5) -> bool:
     return False
 
 
-def _extract_visible_page(page, drawings):
-    """Extract a page's text dict with characters covered by later opaque shapes or drawn in
-    invisible rendering mode (render mode 3 / opacity 0) removed.
-
-    Returns (page_dict, words_or_none, hidden_lines, has_covered, has_invisible)."""
+def _later_covers(drawings):
+    """Opaque rectangles that could hide text: those painted after the first item of the page's
+    display list that is not a drawing (text or an image). A box painted before any text, such
+    as a page background, cannot hide anything and is left out."""
     rects = _opaque_cover_rects(drawings)
+    if not rects:
+        return []
+    seqs = sorted(d["seqno"] for d in drawings)
+    first_other = next((i for i, s in enumerate(seqs) if s != i), len(seqs))
+    return [(s, r) for s, r in rects if s > first_other]
+
+
+def _extract_visible_page(page, drawings):
+    """Extract a page's text dict with the characters that opaque shapes painted later fully cover
+    removed. Text in invisible rendering mode is kept: it is normally the searchable text layer
+    of a scanned page or of lettering drawn as outlines, so it is the page's real content.
+
+    Returns (page_dict, words_or_none, hidden_lines)."""
+    covers = _later_covers(drawings)
     hidden = collections.Counter()
-    has_covered = has_invisible = False
-    for tr in page.get_texttrace():
-        invis = tr.get("type") == 3 or (tr.get("opacity") is not None and tr["opacity"] == 0)
-        if not invis and not rects:
-            continue
-        seqno = tr["seqno"]
-        for u, _gid, orig, cb in tr["chars"]:
-            ch = chr(u)
-            if invis or _char_hidden(cb, rects, seqno):
-                hidden[(ch, round(orig[0], 1), round(orig[1], 1))] += 1
-                if ch.strip():
-                    if invis:
-                        has_invisible = True
-                    else:
-                        has_covered = True
-    if not (has_covered or has_invisible):
-        return page.get_text("dict", flags=pymupdf.TEXT_PRESERVE_IMAGES), None, [], False, False
+    found = False
+    if covers:
+        for tr in page.get_texttrace():
+            seqno = tr["seqno"]
+            tx0, ty0, tx1, ty1 = tr["bbox"]
+            # only boxes painted after this text run and overlapping it can hide its characters
+            cands = [(f, r) for f, r in covers
+                     if f > seqno and r.x0 - 0.5 <= tx1 and tx0 <= r.x1 + 0.5
+                     and r.y0 - 1.5 <= ty1 and ty0 <= r.y1 + 1.5]
+            if not cands:
+                continue
+            for u, _gid, orig, cb in tr["chars"]:
+                if _char_hidden(cb, cands, seqno):
+                    ch = chr(u)
+                    hidden[(ch, round(orig[0], 1), round(orig[1], 1))] += 1
+                    found = found or bool(ch.strip())
+    if not found:
+        return page.get_text("dict", flags=pymupdf.TEXT_PRESERVE_IMAGES), None, []
 
     raw = page.get_text("rawdict", flags=pymupdf.TEXT_PRESERVE_IMAGES)
     hidden_lines = []
@@ -481,7 +495,7 @@ def _extract_visible_page(page, drawings):
             ))
             new_blocks.append(nb)
     raw["blocks"] = new_blocks
-    return raw, words, hidden_lines, has_covered, has_invisible
+    return raw, words, hidden_lines
 
 
 class _Doc:
@@ -493,18 +507,14 @@ class _Doc:
         self.page_words = []
         self.hidden_text = []
         self.hidden_pages = set()
-        self.hidden_covered = False
-        self.hidden_invisible = False
         for pno, (page, dr) in enumerate(zip(doc, self.drawings)):
-            d, words, hlines, hcov, hinv = _extract_visible_page(page, dr)
+            d, words, hlines = _extract_visible_page(page, dr)
             self.pages.append(d)
             self.page_words.append(words)
             if hlines:
                 self.hidden_text.extend(hlines)
                 if _tokens(" ".join(hlines)):
                     self.hidden_pages.add(pno)
-            self.hidden_covered |= hcov
-            self.hidden_invisible |= hinv
         self._normalize()
         self._build_vocabulary()
         self.break_counts = collections.Counter()
@@ -1703,18 +1713,8 @@ def convert(pdf_bytes: bytes, options: Options | None = None) -> Result:
     res.stats["removed_images"] = removed_images
     res.stats["tables"] = sum(1 for b in blocks if b["kind"] == "table")
     res.stats["line_breaks"] = dict(D.break_counts)
-    hw = res.stats["hidden_words"]
-    hp = res.stats["hidden_pages"]
-    if hw:
-        w_lbl = "word" if hw == 1 else "words"
-        p_lbl = "page" if hp == 1 else "pages"
-        if D.hidden_covered and D.hidden_invisible:
-            how = "covered by opaque shapes or invisible"
-        elif D.hidden_invisible:
-            how = "in invisible rendering mode"
-        else:
-            how = "covered by opaque shapes"
-        res.warnings.insert(0, f"skipped {hw} hidden {w_lbl} {how} across {hp} {p_lbl}")
+    # Hidden text is reported once, through stats["hidden_words"] / stats["hidden_pages"]
+    # (the web page and the command line print their own summary), not as a warning.
     return res
 
 

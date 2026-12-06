@@ -62,15 +62,17 @@
           <legend data-i18n="options"></legend>
           <div class="opt-row">
             <span class="opt-label" data-i18n="images"></span>
-            <label><input type="radio" name="images" value="embed" checked> <span data-i18n="img_embed"></span>
-              <small data-i18n="img_embed_hint"></small></label>
-            <label><input type="radio" name="images" value="assets"> <span data-i18n="img_assets"></span>
-              <small data-i18n="img_assets_hint"></small></label>
-            <label><input type="radio" name="images" value="none"> <span data-i18n="img_none"></span>
-              <small data-i18n="img_none_hint"></small></label>
+            <div class="opt-choices">
+              <label><input type="radio" name="images" value="embed" checked>
+                <span><span data-i18n="img_embed"></span> <small data-i18n="img_embed_hint"></small></span></label>
+              <label><input type="radio" name="images" value="assets">
+                <span><span data-i18n="img_assets"></span> <small data-i18n="img_assets_hint"></small></span></label>
+              <label><input type="radio" name="images" value="none">
+                <span><span data-i18n="img_none"></span> <small data-i18n="img_none_hint"></small></span></label>
+            </div>
           </div>
-          <label><input type="checkbox" id="opt-markers" checked> <span data-i18n="opt_markers"></span>
-            <small data-i18n-html="opt_markers_hint"></small></label>
+          <label><input type="checkbox" id="opt-markers" checked>
+            <span><span data-i18n="opt_markers"></span> <small data-i18n-html="opt_markers_hint"></small></span></label>
           <label><input type="checkbox" id="opt-merge" checked> <span data-i18n="opt_merge"></span></label>
           <label><input type="checkbox" id="opt-running" checked> <span data-i18n="opt_running"></span></label>
         </fieldset>

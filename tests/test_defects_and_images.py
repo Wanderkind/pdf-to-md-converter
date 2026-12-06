@@ -36,8 +36,8 @@ class HiddenText(unittest.TestCase):
         self.assertTrue(res.stats["text_complete"], res.stats["missing"])
         self.assertEqual(res.stats["hidden_words"], 6)
         self.assertEqual(res.stats["hidden_pages"], 1)
-        self.assertEqual(len(res.warnings), 1)
-        self.assertIn("6 hidden words", res.warnings[0])
+        # reported once through the stats, not repeated as a warning
+        self.assertEqual(res.warnings, [])
 
     def test_partial_line_coverage_drops_only_covered_part(self):
         def draw(p):
@@ -51,16 +51,39 @@ class HiddenText(unittest.TestCase):
         self.assertNotIn("HideRight", res.markdown)
         self.assertTrue(res.stats["text_complete"], res.stats["missing"])
 
-    def test_invisible_render_mode_3_is_removed(self):
+    def test_invisible_ocr_layer_over_a_scan_is_kept(self):
+        # A scanned page: the page image, then the OCR text in invisible rendering mode.
         def draw(p):
-            p.insert_text((60, 100), "Visible heading line.", fontsize=10)
-            p.insert_text((60, 120), "Ghost OCR layer text.", fontsize=10, render_mode=3)
-        res = convert(_pdf(draw))
-        self.assertIn("Visible heading line.", res.markdown)
-        self.assertNotIn("Ghost OCR", res.markdown)
-        self.assertEqual(res.stats["hidden_words"], 4)
-        self.assertEqual(res.stats["hidden_pages"], 1)
+            pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 60, 80), False)
+            pix.clear_with(235)
+            p.insert_image(p.rect, pixmap=pix)
+            p.insert_text((60, 100), "Searchable words from the scan.", fontsize=10, render_mode=3)
+            p.insert_text((60, 116), "Second recognised line.", fontsize=10, render_mode=3)
+        res = convert(_pdf(draw), Options(remove_images=True))
+        self.assertIn("Searchable words from the scan.", res.markdown)
+        self.assertIn("Second recognised line.", res.markdown)
+        self.assertEqual(res.stats["hidden_words"], 0)
         self.assertTrue(res.stats["text_complete"], res.stats["missing"])
+
+    def test_invisible_text_under_a_later_box_is_still_hidden(self):
+        def draw(p):
+            p.insert_text((60, 100), "Covered invisible words.", fontsize=10, render_mode=3)
+            p.draw_rect(pymupdf.Rect(55, 86, 360, 108), color=None, fill=(1, 1, 1))
+            p.insert_text((60, 100), "Replacement on top.", fontsize=10)
+        res = convert(_pdf(draw))
+        self.assertIn("Replacement on top.", res.markdown)
+        self.assertNotIn("Covered invisible", res.markdown)
+        self.assertEqual(res.stats["hidden_words"], 3)
+
+    def test_box_painted_before_any_text_hides_nothing(self):
+        # Opaque boxes drawn ahead of all text (page backgrounds, panels) cannot cover it.
+        def draw(p):
+            p.draw_rect(pymupdf.Rect(40, 60, 555, 400), color=None, fill=(0.2, 0.3, 0.5))
+            p.draw_rect(pymupdf.Rect(55, 86, 360, 108), color=None, fill=(1, 1, 1))
+            p.insert_text((60, 100), "Text on stacked panels.", fontsize=10)
+        res = convert(_pdf(draw))
+        self.assertIn("Text on stacked panels.", res.markdown)
+        self.assertEqual(res.stats["hidden_words"], 0)
 
     def test_negative_callout_and_shaded_cells_keep_text(self):
         def draw(p):
