@@ -63,7 +63,12 @@ def render_pages(pdf_js, width):
         pages.append(base64.b64encode(pix.tobytes("png")).decode())
     return json.dumps(pages)
 `);
-  postMessage({ type: "ready" });
+  const versions = {
+    pyodide: py.version,
+    pymupdf: py.runPython("import pymupdf; pymupdf.__version__"),
+    mupdf: py.runPython("import pymupdf; pymupdf.mupdf_version"),
+  };
+  postMessage({ type: "ready", versions });
   return py;
 }
 

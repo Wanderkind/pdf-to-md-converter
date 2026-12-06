@@ -18,14 +18,15 @@ themes in the Appearance panel.
 | Cover page | Centred block, title lines merged into one `#` heading, small labels in bold |
 | Ruled / shaded tables | Pipe tables, rebuilt cell by cell from word positions (wrapped cells, split header cells, bold cells) |
 | Header-less key/value tables | Table with an empty header row |
-| Table continued on the next page | One table; the repeated header row is dropped |
+| Table continued on the next page | One table when the repeated headers and column boundaries agree |
 | Shaded call-out boxes | Block quotes with the title on its own line |
 | Bullets, numbered lists | `-` and `1.` lists |
 | Two-column lists (e.g. contents) | Header-less table |
 | Pseudo-code / schema blocks | Fenced code blocks with indentation and blank lines kept |
 | Paragraphs broken by page or column breaks; wrapped reference entries | Joined back into one paragraph |
 | Documents that store every line separately (common in Korean word-processor exports) | Lines re-joined into paragraphs |
-| Korean / CJK text wrapped inside a word | Joined without a stray space (when the PDF keeps spaces at word-boundary wraps) |
+| Korean / CJK text wrapped inside a word | Rejoined using visual line positions and retained spaces, including mixed-script identifiers |
+| Line breaks the layout cannot decide (no retained spaces, a short line in a table cell, a printed line-end hyphen) | Decided from the document's own vocabulary: if the same word is printed elsewhere in the PDF on a single line, only joined (or only separated / only hyphenated), that form is used. Otherwise the printed form is kept and a warning names the page and the break |
 | Enumerated lines (①, 1., 가., bullets) inside one text block | Kept on their own lines |
 | Headings in a larger but non-bold font; drop-shadow duplicates | Headings; the shadow copy is dropped |
 | Wingdings / Symbol font characters | The Unicode symbols they depict (★, ✓, α, →, …) |
@@ -41,7 +42,13 @@ are counted separately.
 
 - Figures that are raster images are not transcribed into text. Add a description by hand if
   readers (or AI tools) need the content of a diagram.
-- Multi-column body text, footnotes and equations come out as plain paragraphs.
+- Two clearly separated text columns are read in column order. More complex layouts, footnotes and equations may need review.
+- Some PDFs discard the evidence that tells a word boundary from a mid-word wrap: no trailing
+  spaces, or an ordinary hyphen used both inside words and as a typesetting break. The
+  converter then looks for the same word printed elsewhere in the document. When the document
+  never prints it (or prints both forms), it keeps the printed form (a space, or the hyphen),
+  counts the case in `stats["line_breaks"]` and adds a warning with the page and the break. An
+  explicit soft hyphen (U+00AD) is always removed. There is no built-in dictionary.
 - Scanned PDFs without a text layer need OCR first.
 - The layout rules are heuristics tuned on report-style documents. Check unusual layouts.
 

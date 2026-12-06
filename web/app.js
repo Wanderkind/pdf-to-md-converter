@@ -19,7 +19,13 @@ function setEngine(state, key, vars) {
 worker.onmessage = (e) => {
   const m = e.data;
   if (m.type === "status") setEngine("loading", m.key);
-  else if (m.type === "ready") setEngine("ready", "engine_ready");
+  else if (m.type === "ready") {
+    setEngine("ready", "engine_ready");
+    if (m.versions) {
+      window.pdf2mdEngine = m.versions;          // for diagnostics: the versions actually loaded
+      engine.title = `Pyodide ${m.versions.pyodide} · PyMuPDF ${m.versions.pymupdf} (MuPDF ${m.versions.mupdf})`;
+    }
+  }
   else if (m.type === "result" || m.type === "error") {
     if (m.type === "error" && m.id === undefined) setEngine("error", "engine_failed", { msg: m.message });
     const p = pending.get(m.id);
@@ -159,8 +165,25 @@ function fillCard(node, name, r) {
     setText(check, "check_missing", { list: miss });
     check.className = "check warn";
   }
+  // How line breaks the layout could not decide were handled, and the converter's warnings
   const warn = node.querySelector(".warnings");
-  if (r.warnings.length) setText(warn, "check_warnings", { list: r.warnings.join("; ") });
+  warn.replaceChildren();
+  const lb = s.line_breaks || {};
+  const joined = (lb.joined_by_document_vocabulary || 0) + (lb.hyphen_removed_by_document_vocabulary || 0);
+  const apart = (lb.space_kept_by_document_vocabulary || 0) + (lb.hyphen_kept_by_document_vocabulary || 0);
+  const undecided = (lb.ambiguous_cjk_break_space_kept || 0) + (lb.ambiguous_hyphen_kept || 0);
+  if (joined + apart + undecided) {
+    const p = document.createElement("p");
+    setText(p, "breaks_summary", { joined, apart, undecided });
+    warn.append(p);
+  }
+  if (r.warnings.length) {
+    const title = document.createElement("p");
+    setText(title, "warnings_title", { n: r.warnings.length });
+    const list = document.createElement("ul");
+    for (const w of r.warnings) list.append(Object.assign(document.createElement("li"), { textContent: w }));
+    warn.append(title, list);
+  }
 
   node.querySelector(".dl-md").onclick = () => download(r.markdown, stem + ".md", "text/markdown;charset=utf-8");
   const zipBtn = node.querySelector(".dl-zip");
