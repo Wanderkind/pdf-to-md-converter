@@ -58,6 +58,8 @@ class Showcase(unittest.TestCase):
         self.assertIn("| Shelf A | Labels checked against the inventory register | Done |", md)
         self.assertIn("| Shelf U | Final check done | In progress |\n| Shelf V | Room locked | Waiting |", md)
         self.assertIn("| Place | Room and shelf, written as one string | East wing, shelf 3 |", md)
+        self.assertIn("| **Room** | **Boxes** | **Condition** |\n|---|---|---|\n| North hall | 128 | Dry, labelled |", md)
+        self.assertIn("| Basement | 212 | Damp corner; boxes moved to shelf 4 |\n| Annex | 37 | Good |", md)
         self.assertIn("| 1. Overview | 4. Storage rules |", md)
         self.assertIn("```\nBox {\n  code\n  place\n  items[]\n}\n```", md)
 
