@@ -26,6 +26,7 @@ import base64
 import collections
 import io
 import re
+import unicodedata
 import zipfile
 from dataclasses import dataclass, field
 
@@ -157,6 +158,15 @@ def _norm_running(text: str) -> str:
     return text
 
 
+def _norm_numbered(text: str) -> str:
+    """Key for margin text containing a number among other words (“Title | Report 7”);
+    empty when the line has no digits or nothing but digits."""
+    text = " ".join(text.split()).lower()
+    if not re.search(r"\d", text) or not re.search(r"[^\W\d_]", text):
+        return ""
+    return "numbered:" + re.sub(r"\d+", "#", text)
+
+
 def _in_page_margin(page, line):
     height = page.rect.height
     return line["bbox"][3] < height * 0.08 or line["bbox"][1] > height * 0.92
@@ -186,6 +196,35 @@ def _wrap_sep(prev_text: str, next_text: str, midword_ok: bool, *, mixed=False) 
     return " "
 
 
+# A printed hyphen at the end of a line, between letters, before a lowercase continuation:
+# either part of the word (well-kept) or a typesetter's break (recon-struction).
+_LINE_HYPHEN_END = re.compile(r"(?<!-)[^\W\d_]-$")
+
+
+def _lex(token: str) -> str:
+    """Normalise a token for vocabulary lookups: NFC, lowercase, edge punctuation removed."""
+    token = re.sub(r"^[^\w]+|[^\w]+$", "", token.replace(" ", " ").strip())
+    return unicodedata.normalize("NFC", token).lower()
+
+
+def _edge_tokens(before: str, after: str) -> tuple[str, str]:
+    """The word fragment ending one visual line and the fragment starting the next."""
+    left = before.replace(" ", " ").split()
+    right = after.replace(" ", " ").split()
+    return (_lex(left[-1]) if left else ""), (_lex(right[0]) if right else "")
+
+
+def _break_context(before: str, after: str, mark: str = "|") -> str:
+    tail = before.replace(" ", " ").rstrip()[-18:]
+    head = after.replace(" ", " ").lstrip()[:18]
+    return f"“…{tail}{mark}{head}…”"
+
+
+def _hyphen_candidate(before: str, after: str) -> bool:
+    after = after.lstrip()
+    return bool(_LINE_HYPHEN_END.search(before.rstrip())) and bool(after) and after[0].islower()
+
+
 def _escape_prose(text: str) -> str:
     text = re.sub(r"([\\*\x60])", r"\\\1", text)
     text = re.sub(r"\[(?=[^]\n]+\]\s*[\[(])", r"\\[", text)
@@ -201,7 +240,11 @@ def spans_to_md(lines, markup: bool = True, separator=None) -> str:
     for li, line in enumerate(lines):
         if li > 0 and runs:
             prev = runs[-1][0].rstrip()
-            if _joins_without_space(prev):
+            hyphen = getattr(separator, "hyphen", None)
+            if hyphen and _hyphen_candidate(prev, _line_text(line)) \
+                    and hyphen(_line_text(lines[li - 1]), _line_text(line)):
+                runs[-1][0] = prev[:-1]                       # typesetter's hyphen: removed
+            elif _joins_without_space(prev):
                 runs[-1][0] = prev
             elif not runs[-1][0].endswith(" "):
                 following = _line_text(line)
@@ -249,6 +292,9 @@ class _Doc:
         self.opts = opts
         self.pages = [p.get_text("dict", flags=pymupdf.TEXT_PRESERVE_IMAGES) for p in doc]
         self._normalize()
+        self._build_vocabulary()
+        self.break_counts = collections.Counter()
+        self.break_decisions = {}       # (page, kind, left, right) -> decision, reused by verify()
         self.running = self._find_running() if opts.drop_running_text else set()
         self.column_edges = {}
         self._measure_pages()
@@ -330,24 +376,85 @@ class _Doc:
                 edges_by_band.append((top, bottom, gutter, edges))
         self.column_edges[pno] = edges_by_band
 
+    # ---- line breaks the layout cannot decide: use the document's own vocabulary
+    def _build_vocabulary(self):
+        """Words and adjacent word pairs as printed within single lines. A word split by a
+        line break never appears here in its joined form, so other occurrences of the same
+        word elsewhere in the document are independent evidence for how to rejoin it."""
+        self.vocab, self.vocab_pairs = collections.Counter(), collections.Counter()
+        for d in self.pages:
+            for b in d["blocks"]:
+                if b["type"]:
+                    continue
+                for l in b["lines"]:
+                    tokens = [t for t in (_lex(t) for t in _line_text(l).replace(" ", " ").split()) if t]
+                    self.vocab.update(tokens)
+                    self.vocab_pairs.update(zip(tokens, tokens[1:]))
+
+    def cjk_break(self, pno, before, after, warnings=None, where=""):
+        """Separator for a CJK|CJK break the layout cannot decide (no trailing-space evidence,
+        or a line that does not reach the edge). Returns "" or " "."""
+        left, right = _edge_tokens(before, after)
+        key = (pno, "cjk", left, right)
+        if warnings is None:                        # verification: reuse the converter's decision
+            return self.break_decisions.get(key, " ")
+        joined = bool(left and right) and self.vocab[left + right] > 0
+        apart = bool(left and right) and self.vocab_pairs[left, right] > 0
+        if joined and not apart:
+            self.break_counts["joined_by_document_vocabulary"] += 1
+            self.break_decisions[key] = ""
+            return ""
+        self.break_decisions[key] = " "
+        if apart and not joined:
+            self.break_counts["space_kept_by_document_vocabulary"] += 1
+            return " "
+        self.break_counts["ambiguous_cjk_break_space_kept"] += 1
+        reason = "the word occurs both joined and separated elsewhere" if joined and apart \
+            else "no trailing space or other occurrence of the word to decide"
+        warnings.append(f"page {pno + 1}: ambiguous{where} line break {_break_context(before, after)} "
+                        f"({reason}); kept a space")
+        return " "
+
+    def hyphen_break(self, pno, before, after, warnings=None, where=""):
+        """True if a printed line-end hyphen is a typesetter's break to remove. Only removed
+        when the document itself prints the joined word and never the hyphenated one."""
+        left, right = _edge_tokens(before, after)
+        key = (pno, "hyphen", left, right)
+        if warnings is None:
+            return self.break_decisions.get(key, False)
+        joined = bool(left and right) and self.vocab[left + right] > 0
+        hyphenated = bool(left and right) and self.vocab[f"{left}-{right}"] > 0
+        self.break_decisions[key] = joined and not hyphenated
+        if joined and not hyphenated:
+            self.break_counts["hyphen_removed_by_document_vocabulary"] += 1
+            return True
+        if hyphenated and not joined:
+            self.break_counts["hyphen_kept_by_document_vocabulary"] += 1
+            return False
+        self.break_counts["ambiguous_hyphen_kept"] += 1
+        warnings.append(f"page {pno + 1}: ambiguous{where} hyphen at a line break "
+                        f"{_break_context(before, after)} (could be part of the word or a "
+                        f"typesetting break); kept the printed hyphen")
+        return False
+
     def wrap_separator(self, pno, warnings):
         def separator(line, following):
             text = _line_text(line)
             full = self._is_full(pno, line)
             if full and not self.wrap_kept and _CJK_END.search(text) and _CJK_START.match(following):
-                warnings.append(f"page {pno + 1}: uncertain CJK word boundary near "
-                                f"y={line['bbox'][3]:.0f}; kept a space")
+                return self.cjk_break(pno, text, following, warnings)
             mixed = self.wrap_has_spaces and bool(re.search(f"[{_CJK}]", text + following))
             return _wrap_sep(text, following, self.wrap_kept and full, mixed=mixed)
+        separator.hyphen = lambda before, after: self.hyphen_break(pno, before, after, warnings)
         return separator
 
     def _find_running(self) -> set:
         n = len(self.doc)
         if n < 2:
             return set()
-        counts = collections.Counter()
+        counts, numbered = collections.Counter(), collections.Counter()
         for page, d in zip(self.doc, self.pages):
-            seen = set()
+            seen, seen_numbered = set(), set()
             for b in d["blocks"]:
                 if b["type"]:
                     continue
@@ -355,15 +462,23 @@ class _Doc:
                     t = _line_text(l)
                     if t.strip() and _in_page_margin(page, l):
                         seen.add(_norm_running(t))
+                        seen_numbered.add(_norm_numbered(t))
             counts.update(seen)
-        return {k for k, v in counts.items() if v >= max(2, 0.5 * n)}
+            numbered.update(seen_numbered)
+        running = {k for k, v in counts.items() if v >= max(2, 0.5 * n)}
+        # Text that carries a changing number ("Report title 7") needs at least three pages of
+        # evidence: on a two-page document a numbered label ("Sample 31") is as likely as a
+        # running footer.
+        running |= {k for k, v in numbered.items() if k and v >= max(3, 0.5 * n)}
+        return running
 
     def is_running(self, page, line) -> bool:
         if not self.running:
             return False
         if not _in_page_margin(page, line):
             return False
-        return _norm_running(_line_text(line)) in self.running
+        text = _line_text(line)
+        return _norm_running(text) in self.running or _norm_numbered(text) in self.running
 
     def _analyze_fonts(self):
         chars = collections.Counter()
@@ -484,8 +599,153 @@ def _ruled_grids(drawings):
     return grids
 
 
+def _extract_detected_table(page, t, spans, D, warnings):
+    """Rebuild a table found by the generic detector (shaded or partly ruled tables) from word
+    positions: columns from the detector, rows from the text lines themselves. Detector cell
+    grids for shaded tables contain sliver cells and spacer rows, so they are not used directly.
+    Returns (rows, header, region, columns) or None."""
+    x0, y0, x1, y1 = t.bbox
+    best = max(([c for c in r.cells if c and c[2] - c[0] > 15] for r in t.rows), key=len, default=[])
+    cols = sorted(c[0] for c in best)
+    if len(cols) < 2:
+        return None          # a single shaded box is a call-out, not a table
+    # Unshaded/unruled columns are sometimes left out of the detected grid: adopt text
+    # lines that sit directly to the right of the table on its rows as an extra column.
+    right = [w for w in page.get_text("words")
+             if x1 - 2 <= w[0] < x1 + 120 and y0 <= (w[1] + w[3]) / 2 <= y1]
+    if right:
+        cols.append(min(w[0] for w in right) - 2)
+        x1 = max(x1, max(w[2] for w in right))
+    words = [w for w in page.get_text("words")
+             if w[2] > x0 and w[0] < x1 and w[3] > y0 + 1 and w[1] < y1 - 1]
+    if not words:
+        return None
+
+    def col_of(w):
+        return max((i for i, c in enumerate(cols) if c - 6 <= w[0]), default=0)
+
+    def span_of(w):
+        cx, cy = (w[0] + w[2]) / 2, (w[1] + w[3]) / 2
+        for sp in spans:
+            b = sp["bbox"]
+            if b[0] - 1 <= cx <= b[2] + 1 and b[1] - 1 <= cy <= b[3] + 1:
+                return sp
+        return None
+
+    vlines = collections.defaultdict(list)            # visual lines per (column, block, line)
+    for w in words:
+        vlines[(col_of(w), w[5], w[6])].append(w)
+    items = []
+    for (ci, _, _), ws in vlines.items():
+        ws.sort(key=lambda w: w[0])
+        items.append((min(w[1] for w in ws), max(w[3] for w in ws), ci, ws))
+    items.sort(key=lambda it: (it[0], it[2]))
+    rows, cur, cur_y1 = [], [], None                  # rows = clusters of touching lines
+    for it in items:
+        if cur and it[0] > cur_y1 + 3:
+            rows.append(cur)
+            cur = []
+        cur.append(it)
+        cur_y1 = it[1] if len(cur) == 1 else max(cur_y1, it[1])
+    if cur:
+        rows.append(cur)
+
+    def join(text, prev_words, current, col_right):
+        last = prev_words[-1]
+        sp = span_of(last)
+        trailing = bool(sp and sp["text"] != sp["text"].rstrip() and sp["text"].rstrip().endswith(last[4]))
+        if _hyphen_candidate(text, current):
+            if D.hyphen_break(page.number, text, current, warnings, " table-cell"):
+                return text.rstrip()[:-1] + current
+            return text + current
+        if _joins_without_space(text):
+            return text + current
+        if not trailing and _CJK_END.search(text) and _CJK_START.match(current):
+            size = sp["size"] if sp else D.body_size
+            if last[2] >= col_right - 2 * size and D.wrap_kept and D.wrap_has_spaces:
+                return text + current                 # full line, PDF keeps spaces at word ends
+            return text + D.cjk_break(page.number, text, current, warnings, " table-cell") + current
+        return text + " " + current
+
+    def cell_text(cell_items, ci):
+        col_right = cols[ci + 1] if ci + 1 < len(cols) else x1
+        text, prev_words, allbold, white, n = "", None, True, True, 0
+        for it in sorted(cell_items, key=lambda it: it[0]):
+            line = " ".join(w[4] for w in it[3])
+            text = line if not text else join(text, prev_words, line, col_right)
+            prev_words = it[3]
+            for w in it[3]:
+                sp = span_of(w)
+                n += 1
+                allbold &= bool(sp and _is_bold(sp))
+                white &= bool(sp and sp["color"] == WHITE)
+        return _escape_prose(text.replace("­", "")), (allbold and n > 0), (white and n > 0)
+
+    grid = []
+    for r in rows:
+        per_col = collections.defaultdict(list)
+        for it in r:
+            per_col[it[2]].append(it)
+        grid.append([cell_text(per_col.get(i, []), i) for i in range(len(cols))])
+    first = [c for c in grid[0] if c[0]]
+    header = bool(first) and len(grid) > 1 and all(c[1] or c[2] for c in first) \
+        and len(first) >= max(1, len(cols) - 1)
+    out_rows = []
+    for ri, r in enumerate(grid):
+        cells = []
+        for text, bold, _ in r:
+            text = _esc_cell(text)
+            cells.append(f"**{text}**" if text and (bold or (header and ri == 0)) else text)
+        out_rows.append(cells)
+    region = (x0, min(y0, min(w[1] for w in words)), x1, max(y1, max(w[3] for w in words)))
+    return out_rows, header, region, tuple(cols[1:])
+
+
+def _normalize_cells(cell_rows, sliver=15.0, spacer=8.0, snap=8.0):
+    """Clean a detected cell grid. Shaded rows and cell padding make table detectors report
+    sliver cells a few points wide and spacer rows a few points high, often offset from row
+    to row. Merge slivers into their neighbour, drop spacer rows, and align every row to
+    shared column edges so each Markdown row has the same number of cells. A clean ruled
+    grid passes through unchanged."""
+    rows = []
+    for row in cell_rows:
+        cells = sorted(tuple(c) for c in row if c)
+        if not cells or max(c[3] - c[1] for c in cells) < spacer:
+            continue
+        merged = []
+        for c in cells:
+            if merged and (c[2] - c[0] < sliver or merged[-1][2] - merged[-1][0] < sliver):
+                p = merged[-1]
+                merged[-1] = (p[0], min(p[1], c[1]), max(p[2], c[2]), max(p[3], c[3]))
+            else:
+                merged.append(c)
+        rows.append(merged)
+    if not rows:
+        return []
+    edges = []                                   # shared left edges of columns
+    for x in sorted(c[0] for row in rows for c in row):
+        if not edges or x - edges[-1][-1] > snap:
+            edges.append([x])
+        else:
+            edges[-1].append(x)
+    lefts = [sum(e) / len(e) for e in edges]
+    out = []
+    for row in rows:
+        aligned = [None] * len(lefts)
+        for c in row:
+            i = min(range(len(lefts)), key=lambda k: abs(lefts[k] - c[0]))
+            if aligned[i] is None:
+                aligned[i] = c
+            else:                                # two cells snapped together: widen the first
+                p = aligned[i]
+                aligned[i] = (min(p[0], c[0]), min(p[1], c[1]), max(p[2], c[2]), max(p[3], c[3]))
+        out.append(aligned)
+    return out
+
+
 def _extract_table(page, bounds, cell_rows, spans, D, warnings):
     """Rebuild a detected grid using the positions of its actual cells."""
+    cell_rows = _normalize_cells(cell_rows)
     best = max(([cell for cell in row if cell] for row in cell_rows), key=len, default=[])
     if len(best) < 2:
         return None
@@ -516,11 +776,23 @@ def _extract_table(page, bounds, cell_rows, spans, D, warnings):
                     before += prior_span["text"][len(prior_span["text"].rstrip()):]
                 font_size = prior_span["size"] if prior_span else D.body_size
                 full = prior_word[2] >= cell[2] - 2 * font_size
-                if _CJK_END.search(before) and _CJK_START.match(current) and not (full and D.wrap_kept):
-                    warnings.append(f"page {page.number + 1}: uncertain CJK table-cell word boundary "
-                                    f"near y={prior_word[3]:.0f}; kept a space")
-                mixed = D.wrap_has_spaces and bool(re.search(f"[{_CJK}]", text + current))
-                text += _wrap_sep(before, current, full and D.wrap_kept, mixed=mixed)
+                where = " table-cell"
+                if _hyphen_candidate(text, current):
+                    if D.hyphen_break(page.number, text, current, warnings, where):
+                        text = text.rstrip()[:-1]
+                    text += current
+                    styles.extend(row_spans)
+                    previous = row[-1], row_spans[-1]
+                    continue
+                if _CJK_END.search(before) and _CJK_START.match(current) and not (full and D.wrap_kept) \
+                        and before == before.rstrip():
+                    text += D.cjk_break(page.number, text, current, warnings, where)
+                else:
+                    mixed = D.wrap_has_spaces and bool(re.search(f"[{_CJK}]", text + current))
+                    sep = _wrap_sep(before, current, full and D.wrap_kept, mixed=mixed)
+                    if not sep and before != before.rstrip() and not _joins_without_space(before.rstrip()):
+                        sep = " "        # the PDF's trailing space is not part of the word-built text
+                    text += sep
             text += current
             styles.extend(row_spans)
             previous = row[-1], row_spans[-1]
@@ -758,11 +1030,13 @@ def convert(pdf_bytes: bytes, options: Options | None = None) -> Result:
             found = []
             res.warnings.append(f"page {pno + 1}: table detection failed ({e})")
         ruled = _ruled_grids(drawings)
-        detected = [(t.bbox, [row.cells for row in t.rows]) for t in found
+        detected = [t for t in found
                     if not any(_center_in(t.bbox, bounds) or _center_in(bounds, t.bbox)
                                for bounds, _ in ruled)]
-        for bounds, cells in ruled + detected:
-            got = _extract_table(page, bounds, cells, spans, D, res.warnings)
+        # explicit ruled grids use their drawn cells; other detected tables use text geometry
+        for bounds, cells, table in [(b, c, None) for b, c in ruled] + [(t.bbox, None, t) for t in detected]:
+            got = (_extract_table(page, bounds, cells, spans, D, res.warnings) if table is None
+                   else _extract_detected_table(page, table, spans, D, res.warnings))
             if not got:
                 continue
             rows, header, region, columns = got
@@ -863,6 +1137,7 @@ def convert(pdf_bytes: bytes, options: Options | None = None) -> Result:
     res.stats["pages"] = len(doc)
     res.stats["images"] = figno
     res.stats["tables"] = sum(1 for b in blocks if b["kind"] == "table")
+    res.stats["line_breaks"] = dict(D.break_counts)
     return res
 
 
@@ -906,14 +1181,20 @@ def _postprocess(blocks, D: _Doc, opts: Options, res: Result):
                 and -2 <= b["y"] - prev["y1"] < D.body_size * 0.8
             page_break = b["first_on_page"] and prev.get("end_page", prev["page"]) == b["page"] - 1
             if (close or page_break) and re.search(r"[A-Za-z0-9,;:\-–(]$", a) and re.match(r"[a-z(]", c):
-                merged = a + _wrap_sep(a, c, False) + c
+                if _hyphen_candidate(a, c) and D.hyphen_break(prev.get("end_page", prev["page"]) - 1, a, c, res.warnings):
+                    merged = a[:-1] + c
+                else:
+                    merged = a + _wrap_sep(a, c, False) + c
             elif re.search(r"(?<!\*)\*$", a) and re.match(r"\*(?!\*)", c) and not re.search(r"[.!?:]\*$", a) \
                     and prev["page"] == b["page"]:
                 merged = a[:-1] + " " + c[1:]
             elif (close or page_break) and prev.get("end_full") and _CJK_START.match(c) and not _ITEM_RE.match(c) \
                     and re.search(f"[{_CJK},·、)\\]」』]$", a):
                 # CJK text continued in the next block or on the next page
-                sep = "" if (D.wrap_kept and not prev.get("end_space") and _CJK_END.search(a)) else " "
+                if D.wrap_kept or prev.get("end_space") or not _CJK_END.search(a):
+                    sep = "" if (D.wrap_kept and not prev.get("end_space") and _CJK_END.search(a)) else " "
+                else:                                   # no trailing-space evidence in this PDF
+                    sep = D.cjk_break(prev.get("end_page", prev["page"]) - 1, a, c, res.warnings)
                 merged = a + sep + c
             elif prev["page"] == b["page"] and re.match(r"(\[\d+\]|\d+\.)\s", a) \
                     and not re.match(r"\[\d|\d+\.\s|[-#>|]", c) \
@@ -1032,7 +1313,35 @@ def verify(pdf_bytes: bytes, markdown: str, D: _Doc | None = None, omitted=()) -
         D = _Doc(pymupdf.open(stream=pdf_bytes, filetype="pdf"), Options())
     # Reconstruct only physically plausible wraps in the source. Margin text is inventoried
     # on its own so it cannot interrupt body text spanning a page break.
-    text, margins, prev, prev_pno = [], [], None, None
+    def append(stream, line, pno, t):
+        """Append a line to a text stream, joined to the stream's previous line the way the
+        converter joins wrapped lines."""
+        buf, state = stream
+        prev, prev_pno = state
+        if prev is not None:
+            aligned = abs(prev["bbox"][0] - line["bbox"][0]) <= 3
+            close = prev_pno == pno and -2 <= line["bbox"][1] - prev["bbox"][3] < D.body_size
+            previous_text = _line_text(prev)
+            continuation = aligned and (close or prev_pno == pno - 1) \
+                and not (_ITEM_RE.match(t) and not D._is_full(prev_pno, prev)) \
+                and not re.search(r"[.!?。！？]\s*$", previous_text) \
+                and (close or _CJK_START.match(t.lstrip()) or t.lstrip()[:1].islower())
+            key = (prev_pno, "cjk", *_edge_tokens(previous_text, t))
+            if continuation and _hyphen_candidate(previous_text, t) \
+                    and D.hyphen_break(prev_pno, previous_text, t):
+                buf[-1] = buf[-1].rstrip()[:-1]
+            elif continuation and key in D.break_decisions and previous_text == previous_text.rstrip() \
+                    and _CJK_END.search(previous_text) and _CJK_START.match(t):
+                buf.append(D.break_decisions[key])
+            elif continuation:
+                buf.append(D.wrap_separator(prev_pno, None)(prev, t))
+            else:
+                buf.append(" ")
+        buf.append(t)
+        state[:] = [line, pno]
+
+    body = ([], [None, None])
+    margin = ([], [None, None])
     for pno, (page, d) in enumerate(zip(D.doc, D.pages)):
         for b in d["blocks"]:
             if b["type"]:
@@ -1041,23 +1350,17 @@ def verify(pdf_bytes: bytes, markdown: str, D: _Doc | None = None, omitted=()) -
                 t = _line_text(l)
                 if not t.strip() or D.is_running(page, l):
                     continue
-                if l["bbox"][1] > page.rect.height * 0.92:
-                    margins.append(t)
-                    continue
-                if prev is not None:
-                    aligned = abs(prev["bbox"][0] - l["bbox"][0]) <= 3
-                    close = prev_pno == pno and -2 <= l["bbox"][1] - prev["bbox"][3] < D.body_size
-                    previous_text = _line_text(prev)
-                    continuation = aligned and (close or prev_pno == pno - 1) \
-                        and not _ITEM_RE.match(t) and not re.search(r"[.!?。！？]\s*$", previous_text)
-                    if continuation:
-                        text.append(D.wrap_separator(prev_pno, [])(prev, t))
-                    else:
-                        text.append(" ")
-                text.append(t)
-                prev, prev_pno = l, pno
+                prev, prev_pno = body[1]
+                # Bottom-margin text (specimen labels, notes) is inventoried in its own stream
+                # so it cannot interrupt body text running over a page break, unless it directly
+                # continues the body line above it (dense pages run into this zone).
+                in_margin = l["bbox"][1] > page.rect.height * 0.92 and not (
+                    prev is not None and prev_pno == pno and abs(prev["bbox"][0] - l["bbox"][0]) <= 3
+                    and -2 <= l["bbox"][1] - prev["bbox"][3] < D.body_size and D._is_full(pno, prev))
+                append(margin if in_margin else body, l, pno, t)
+    text, margins = body[0], margin[0]
     # "*" is dropped on both sides: bold/italic markers may sit inside a word ("**ab**c").
-    a = _tokens(("".join(text) + " " + " ".join(margins)).replace("*", "").replace("\u00ad", ""))
+    a = _tokens(("".join(text) + " " + "".join(margins)).replace("*", "").replace("\u00ad", ""))
     md = re.sub(r"<!--.*?-->", " ", markdown)
     md = re.sub(r"!\[(?:\\.|[^\]\\])*\]\([^)]*\)", " ", md)
     md = re.sub(r"(?<!\\)</?[A-Za-z][^>\n]*>", " ", md)

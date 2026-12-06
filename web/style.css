@@ -198,3 +198,9 @@ button.link { background: none; border: none; padding: 0; color: var(--accent); 
 .theme-list legend { font-weight: 600; padding: 10px 0 4px; float: left; width: 100%; }
 .theme-list label { display: flex; align-items: center; gap: 7px; cursor: pointer; clear: both; }
 .theme-list input { margin: 0; accent-color: var(--accent); }
+
+/* line-break summary and converter warnings */
+.warnings p { margin: 0 0 4px; font-size: 0.85rem; color: var(--warn); }
+.warnings ul { margin: 0 0 12px; padding-left: 20px; max-height: 11em; overflow: auto;
+  font-size: 0.82rem; color: var(--muted); }
+.warnings li { margin: 2px 0; overflow-wrap: anywhere; }
