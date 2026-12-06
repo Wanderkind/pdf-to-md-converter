@@ -318,6 +318,27 @@ def build() -> bytes:
                 text(p, xx, top + 12, part, font, 9, INK)
                 xx += pymupdf.get_text_length(part, fontname=font, fontsize=9) + 5
 
+    y += len(vrows) * rh + 32
+    h3(p, y, "6.3 Open-sided table with merged rows")
+    y += 16
+    oxs = [LEFT, 160, 320, 430, RIGHT]
+    oys = [y, y + 22, y + 40, y + 58, y + 76]
+    for i in range(4):
+        p.draw_rect(pymupdf.Rect(oxs[i], oys[0], oxs[i + 1], oys[1]), color=None, fill=SHADE)
+    for x in oxs[1:-1]:
+        p.draw_line((x, oys[0]), (x, oys[-1]), color=RULE, width=0.5)
+    for ry, w in ((oys[0], 1.4), (oys[1], 1.4), (oys[2], 0.5), (oys[4], 1.4)):
+        p.draw_line((oxs[0], ry), (oxs[-1], ry), color=INK if w > 1 else RULE, width=w)
+    p.draw_line((oxs[1], oys[3]), (oxs[-1], oys[3]), color=RULE, width=0.5)
+    for i, s in enumerate(("Group", "Crate", "Wing", "Count")):
+        text(p, oxs[i] + 8, oys[0] + 15, s, "helv", 9, INK)
+    for i, s in enumerate(("Priority", "CR-01", "North", "12")):
+        text(p, oxs[i] + 8, oys[1] + 13, s, "helv", 9, INK)
+    text(p, oxs[0] + 8, oys[3] + 3, "Standard", "helv", 9, INK)
+    for ri, vals in ((2, ("CR-02", "East", "24")), (3, ("CR-03", "South", "18"))):
+        for ci, s in enumerate(vals, 1):
+            text(p, oxs[ci] + 8, oys[ri] + 13, s, "helv", 9, INK)
+
     doc.subset_fonts()
     return doc.tobytes(garbage=3, deflate=True)
 
