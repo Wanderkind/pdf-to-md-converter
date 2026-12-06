@@ -98,16 +98,26 @@ _SYMBOL = {
 
 
 def map_symbol_font(font: str, text: str) -> str:
-    """Translate single-byte codes of Wingdings / Symbol fonts to the Unicode they depict.
-    Characters that were already extracted as proper Unicode are left alone."""
+    """Translate single-byte and Microsoft PUA (0xF000+byte) codes of Wingdings / Symbol /
+    OpenSymbol fonts to the Unicode they depict. Characters that were already extracted as
+    proper Unicode are left alone."""
     f = font.lower()
     if re.search(r"wingdings(?![\s_-]*[23])", f):
         table = _WINGDINGS
-    elif f.split("+")[-1].startswith("symbol"):
+    elif "symbol" in f.split("+")[-1]:
         table = _SYMBOL
     else:
         return text
-    return "".join(table.get(ord(ch), ch) if ord(ch) < 0x100 else ch for ch in text)
+    out = []
+    for ch in text:
+        cp = ord(ch)
+        if cp < 0x100:
+            out.append(table.get(cp, ch))
+        elif 0xF020 <= cp <= 0xF0FF:
+            out.append(table.get(cp - 0xF000, ch))
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 @dataclass
@@ -150,6 +160,15 @@ def _is_bold(sp) -> bool:
 def _is_italic(sp) -> bool:
     f = sp["font"].lower()
     return "italic" in f or "oblique" in f or bool(sp["flags"] & 2)
+
+
+def _is_mono_font(font: str) -> bool:
+    f = font.lower()
+    return any(k in f for k in ("mono", "courier", "consolas", "menlo", "d2coding", "fixed"))
+
+
+def _is_mono(sp) -> bool:
+    return bool(sp["flags"] & 8) or _is_mono_font(sp["font"])
 
 
 def _style(sp) -> str:
@@ -232,6 +251,10 @@ def _wrap_sep(prev_text: str, next_text: str, midword_ok: bool, *, mixed=False) 
     if _joins_without_space(prev) or prev_text != prev:
         return ""
     following = next_text.lstrip()
+    if re.search(r"https?://\S+$", prev) and following \
+            and not _ITEM_RE.match(following) and not following.startswith(("-", "[", "(")) \
+            and re.match(r"^[A-Za-z0-9%._~:/?#\[\]@!$&'()*+,;=-]+", following):
+        return ""
     if midword_ok:
         if _CJK_END.search(prev) and _CJK_START.match(following):
             return ""
@@ -399,13 +422,160 @@ def _gap_spaced(chars, size, line):
     return out
 
 
-def _spaced_dict(raw):
+def _reorder_interleaved_lines(raw):
+    """Merge lines within a rawdict block that share the same visual baseline and interleave
+    horizontally (common in LibreOffice/Word exports where fallback-font punctuation such as
+    em-dashes or curly quotes is placed in a separate line slightly above the CJK baseline).
+    Returns True if any line was rebuilt."""
+    changed = False
+    for b in raw["blocks"]:
+        if b["type"] or len(b["lines"]) < 2:
+            continue
+        lines = b["lines"]
+        # Only horizontal lines participate.
+        groups: list[list[dict]] = []
+        for l in lines:
+            d = l.get("dir", (1, 0))
+            if abs(d[0] - 1) > 1e-3 or abs(d[1]) > 1e-3:
+                groups.append([l])
+                continue
+            placed = False
+            lh = l["bbox"][3] - l["bbox"][1]
+            for g in groups:
+                gd = g[0].get("dir", (1, 0))
+                if abs(gd[0] - 1) > 1e-3 or abs(gd[1]) > 1e-3:
+                    continue
+                gy0 = min(x["bbox"][1] for x in g)
+                gy1 = max(x["bbox"][3] for x in g)
+                h_min = min(lh, gy1 - gy0)
+                if h_min <= 0:
+                    continue
+                ov = min(l["bbox"][3], gy1) - max(l["bbox"][1], gy0)
+                if ov >= 0.55 * h_min:
+                    g.append(l)
+                    placed = True
+                    break
+            if not placed:
+                groups.append([l])
+
+        new_lines = []
+        block_changed = False
+        for g in groups:
+            if len(g) == 1:
+                new_lines.append(g[0])
+                continue
+            # Check whether lines in g actually interleave or sit close horizontally (not
+            # separate table/layout columns across a wide gap).
+            max_sz = max((sp.get("size", 10) for l in g for sp in l["spans"]), default=10.0)
+            by_x = sorted(g, key=lambda l: l["bbox"][0])
+            close_horz = True
+            cur_x1 = by_x[0]["bbox"][2]
+            overlaps_x = False
+            for l in by_x[1:]:
+                if l["bbox"][0] < cur_x1 - 0.5:
+                    overlaps_x = True
+                if l["bbox"][0] > cur_x1 + max(24.0, 2.2 * max_sz):
+                    close_horz = False
+                    break
+                cur_x1 = max(cur_x1, l["bbox"][2])
+            out_of_order = [id(l) for l in g] != [id(l) for l in by_x]
+            if not (close_horz and (overlaps_x or out_of_order)):
+                new_lines.extend(g)
+                continue
+            # Never merge drop-shadow / faux-bold duplicate lines drawn twice slightly offset.
+            line_strs = ["".join(c["c"] for sp in l["spans"] for c in sp.get("chars", ())).strip() for l in g]
+            nonempty_strs = [s for s in line_strs if s]
+            if len(nonempty_strs) != len(set(nonempty_strs)):
+                new_lines.extend(g)
+                continue
+            line_nonspace = [[(c["c"], c["bbox"][0]) for sp in l["spans"]
+                              for c in sp.get("chars", ()) if not c["c"].isspace()] for l in g]
+            is_shadow = False
+            for idx_a, ca in enumerate(line_nonspace):
+                if len(ca) < 2:
+                    continue
+                for cb in line_nonspace[idx_a + 1:]:
+                    if len(cb) < 2:
+                        continue
+                    matches = sum(1 for ch, x in ca if any(ch2 == ch and abs(x2 - x) <= 3.0 for ch2, x2 in cb))
+                    if matches >= 0.5 * min(len(ca), len(cb)):
+                        is_shadow = True
+                        break
+                if is_shadow:
+                    break
+            if is_shadow:
+                new_lines.extend(g)
+                continue
+
+            # Collect all characters with their span metadata, sorted left-to-right by x0.
+            char_items = []
+            for l in g:
+                for sp in l["spans"]:
+                    meta = {k: v for k, v in sp.items() if k != "chars"}
+                    for c in sp.get("chars", ()):
+                        char_items.append((c, meta))
+            if not char_items:
+                new_lines.extend(g)
+                continue
+            # Drop space characters whose x-center lies inside a non-space character (fallback
+            # runs often duplicate spaces where a dash/quote sits).
+            nonspace_xs = [(c["bbox"][0], c["bbox"][2]) for c, _ in char_items if not c["c"].isspace()]
+            kept = []
+            for c, meta in char_items:
+                if c["c"].isspace():
+                    cx = (c["bbox"][0] + c["bbox"][2]) / 2
+                    if any(x0 - 0.5 <= cx <= x1 + 0.5 for x0, x1 in nonspace_xs):
+                        continue
+                kept.append((c, meta))
+            kept.sort(key=lambda item: (item[0]["bbox"][0], item[0]["bbox"][1]))
+            # Deduplicate overlapping spaces at nearly the same x.
+            dedup = []
+            for c, meta in kept:
+                if c["c"].isspace() and dedup and dedup[-1][0]["c"].isspace() \
+                        and c["bbox"][0] <= dedup[-1][0]["bbox"][2] + 1.0:
+                    continue
+                dedup.append((c, meta))
+            # Group adjacent characters sharing span style into spans.
+            rebuilt_spans = []
+            for c, meta in dedup:
+                key = (meta.get("font"), round(meta.get("size", 10), 2),
+                       meta.get("flags"), meta.get("color"))
+                if rebuilt_spans and rebuilt_spans[-1][0] == key:
+                    rebuilt_spans[-1][2].append(c)
+                else:
+                    rebuilt_spans.append((key, meta, [c]))
+            spans_out = []
+            for _, meta, cs in rebuilt_spans:
+                nsp = dict(meta)
+                nsp["chars"] = cs
+                nsp["bbox"] = (
+                    min(c["bbox"][0] for c in cs),
+                    min(c["bbox"][1] for c in cs),
+                    max(c["bbox"][2] for c in cs),
+                    max(c["bbox"][3] for c in cs),
+                )
+                spans_out.append(nsp)
+            merged_line = dict(g[0], spans=spans_out, bbox=(
+                min(s["bbox"][0] for s in spans_out),
+                min(s["bbox"][1] for s in spans_out),
+                max(s["bbox"][2] for s in spans_out),
+                max(s["bbox"][3] for s in spans_out),
+            ))
+            new_lines.append(merged_line)
+            block_changed = True
+            changed = True
+        if block_changed:
+            b["lines"] = new_lines
+    return changed
+
+
+def _spaced_dict(raw, force_words=False):
     """Turn a rawdict into the dict PyMuPDF would return, with missing word spaces restored.
 
-    Returns (page_dict, words_or_none, []); words are built only when a space was restored, so
-    that table code splits the same words the text shows (otherwise PyMuPDF's words are used)."""
+    Returns (page_dict, words_or_none, []); words are built only when a space was restored or
+    interleaved lines were reordered, so that table code splits the same words the text shows."""
     words = []
-    restored = False
+    restored = force_words
     for bno, b in enumerate(raw["blocks"]):
         if b["type"]:
             continue
@@ -459,8 +629,9 @@ def _extract_visible_page(page, drawings):
                     hidden[(ch, round(orig[0], 1), round(orig[1], 1))] += 1
                     found = found or bool(ch.strip())
     raw = page.get_text("rawdict", flags=pymupdf.TEXT_PRESERVE_IMAGES)
+    reordered = _reorder_interleaved_lines(raw)
     if not found:
-        return _spaced_dict(raw)
+        return _spaced_dict(raw, force_words=reordered)
     hidden_lines = []
     words = []
     new_blocks = []
@@ -607,6 +778,8 @@ class _Doc:
             page_words = self.words(pno)
             vruled = _vertical_rule_tables(drawings, page_words, [b for b, _ in ruled])
             claimed = [b for b, _ in ruled] + [b for b, _, _ in vruled]
+            banded = _shaded_band_tables(page, drawings, page_words, claimed)
+            claimed = claimed + [b for b, _, _ in banded]
             detected = [t for t in found
                         if not _is_vector_diagram(t, drawings)
                         and not any(_center_in(t.bbox, bounds) or _center_in(bounds, t.bbox)
@@ -617,7 +790,7 @@ class _Doc:
             side_by_side = _side_by_side(panels, all_boxes)
             all_bboxes = [b for b in taken + [fb for fb, _ in fallback]
                           if not (side_by_side and _spans_panels(b, side_by_side, all_boxes))]
-            self.page_tables.append((ruled, rules, vruled, detected, fallback, all_bboxes,
+            self.page_tables.append((ruled, rules, vruled, banded, detected, fallback, all_bboxes,
                                      panels, side_by_side, all_boxes))
 
     def words(self, pno: int):
@@ -814,7 +987,7 @@ class _Doc:
         sig_all = collections.Counter()
         heads = collections.defaultdict(set)
         for pno, (page, d) in enumerate(zip(self.doc, self.pages)):
-            t_bboxes = self.page_tables[pno][5] if pno < len(self.page_tables) else ()
+            t_bboxes = self.page_tables[pno][6] if pno < len(self.page_tables) else ()
             for b in d["blocks"]:
                 if b["type"]:
                     continue
@@ -857,7 +1030,7 @@ class _Doc:
                         and not has_img_after(tail["bbox"][1]):
                     self.signoffs.add(id(tail))
         for pno, (page, d) in enumerate(zip(self.doc, self.pages)):
-            t_bboxes = self.page_tables[pno][5] if pno < len(self.page_tables) else ()
+            t_bboxes = self.page_tables[pno][6] if pno < len(self.page_tables) else ()
             for b in d["blocks"]:
                 if b["type"]:
                     continue
@@ -958,50 +1131,119 @@ def _stroked_h_lines(drawings, min_len=20.0):
     return segs
 
 
-def _ruled_grids(drawings):
-    """Use drawn boundaries when they explicitly describe a complete ruled grid."""
+def _grid_segments(drawings):
+    """Extract visible horizontal and vertical table-rule segments from both stroked lines and
+    filled hairline rectangles (width or height <= 2.5pt). Collinear touching horizontal
+    segments (per-cell rules) are merged into continuous horizontal runs.
+    Returns (merged_h, raw_h, raw_v)."""
     raw_h = []
     raw_v = []
     for drawing in drawings:
-        if drawing["type"] == "f":
+        dtype = drawing.get("type") or ""
+        if dtype == "f":
+            fill = drawing.get("fill")
+            if fill is None or min(fill) >= 0.985:
+                continue
+            op = drawing.get("fill_opacity")
+            if op is not None and op < 0.1:
+                continue
+            items = drawing["items"]
+            rects = []
+            if items and all(it[0] == "re" for it in items):
+                rects = [it[1] for it in items]
+            elif len(items) in (3, 4) and all(it[0] == "l" for it in items):
+                if all(abs(it[1].x - it[2].x) <= 0.5 or abs(it[1].y - it[2].y) <= 0.5 for it in items):
+                    rects = [drawing["rect"]]
+            for r in rects:
+                if r.height <= 2.5 and r.width >= 15:
+                    raw_h.append((r.x0, r.x1, (r.y0 + r.y1) / 2))
+                elif r.width <= 2.5 and r.height >= 6:
+                    raw_v.append(((r.x0 + r.x1) / 2, r.y0, r.y1))
             continue
         col = drawing.get("color")
-        if col is not None and min(col) >= 0.985:
-            continue
+        visible_stroke = col is None or min(col) < 0.985
+        fill = drawing.get("fill")
+        visible_fill = fill is not None and min(fill) < 0.985
         for item in drawing["items"]:
-            if item[0] != "l":
-                continue
-            first, last = item[1:]
-            x0, x1 = sorted((first.x, last.x))
-            y0, y1 = sorted((first.y, last.y))
-            if abs(y1 - y0) <= 0.5 and x1 - x0 >= 30:
-                raw_h.append((x0, x1, (y0 + y1) / 2))
-            elif abs(x1 - x0) <= 0.5 and y1 - y0 >= 6:
-                raw_v.append(((x0 + x1) / 2, y0, y1))
+            if item[0] == "l" and visible_stroke:
+                first, last = item[1:]
+                x0, x1 = sorted((first.x, last.x))
+                y0, y1 = sorted((first.y, last.y))
+                if abs(y1 - y0) <= 0.5 and x1 - x0 >= 15:
+                    raw_h.append((x0, x1, (y0 + y1) / 2))
+                elif abs(x1 - x0) <= 0.5 and y1 - y0 >= 6:
+                    raw_v.append(((x0 + x1) / 2, y0, y1))
+            elif item[0] == "re" and (visible_stroke or visible_fill):
+                r = item[1]
+                if r.height <= 2.5 and r.width >= 15:
+                    raw_h.append((r.x0, r.x1, (r.y0 + r.y1) / 2))
+                elif r.width <= 2.5 and r.height >= 6:
+                    raw_v.append(((r.x0 + r.x1) / 2, r.y0, r.y1))
+    # Merge collinear touching horizontal segments (e.g. per-cell hairline borders).
+    by_y: list[list] = []                          # [y, [(x0, x1, y), ...]]
+    for x0, x1, y in sorted(raw_h, key=lambda s: (s[2], s[0])):
+        if by_y and abs(y - by_y[-1][0]) <= 1.2:
+            by_y[-1][1].append((x0, x1, y))
+        else:
+            by_y.append([y, [(x0, x1, y)]])
+    merged_h = []
+    for _, segs in by_y:
+        segs.sort(key=lambda s: s[0])
+        cx0, cx1, ys = segs[0][0], segs[0][1], [segs[0][2]]
+        for x0, x1, y in segs[1:]:
+            if x0 <= cx1 + 2.0:
+                cx1 = max(cx1, x1)
+                ys.append(y)
+            else:
+                if cx1 - cx0 >= 30:
+                    merged_h.append((cx0, cx1, sum(ys) / len(ys)))
+                cx0, cx1, ys = x0, x1, [y]
+        if cx1 - cx0 >= 30:
+            merged_h.append((cx0, cx1, sum(ys) / len(ys)))
+    return merged_h, raw_h, raw_v
 
-    # Cluster horizontal spans with matching (left, right) within 1.0pt (stroke overhang)
+
+def _ruled_grids(drawings):
+    """Use drawn boundaries when they explicitly describe a complete ruled grid."""
+    merged_h, _, raw_v = _grid_segments(drawings)
+    if not merged_h or not raw_v:
+        return []
+
+    # Cluster horizontal spans with matching (left, right) within 1.5pt (stroke overhang)
     h_groups: list[list] = []                      # [left, right, [ys]]
-    for x0, x1, y in raw_h:
+    for x0, x1, y in merged_h:
         for g in h_groups:
-            if abs(g[0] - x0) <= 1.0 and abs(g[1] - x1) <= 1.0:
+            if abs(g[0] - x0) <= 1.5 and abs(g[1] - x1) <= 1.5:
                 g[2].append(y)
                 break
         else:
             h_groups.append([x0, x1, [y]])
 
-    # Cluster vertical segments by x within 1.0pt
+    # Cluster vertical segments by x within 1.5pt and merge collinear touching vertical segments
     v_by_x = collections.defaultdict(list)
     for x, y0, y1 in raw_v:
         placed = False
         for kx in list(v_by_x):
-            if abs(kx - x) <= 1.0:
+            if abs(kx - x) <= 1.5:
                 v_by_x[kx].append((x, y0, y1))
                 placed = True
                 break
         if not placed:
             v_by_x[x].append((x, y0, y1))
-    vertical = [(sum(s[0] for s in segs) / len(segs), [(s[1], s[2]) for s in segs])
-                for segs in v_by_x.values()]
+    vertical = []
+    for segs in v_by_x.values():
+        vx = sum(s[0] for s in segs) / len(segs)
+        segs.sort(key=lambda s: s[1])
+        vruns = []
+        cy0, cy1 = segs[0][1], segs[0][2]
+        for _, y0, y1 in segs[1:]:
+            if y0 <= cy1 + 2.0:
+                cy1 = max(cy1, y1)
+            else:
+                vruns.append((cy0, cy1))
+                cy0, cy1 = y0, y1
+        vruns.append((cy0, cy1))
+        vertical.append((vx, vruns))
 
     grids = []
 
@@ -1011,17 +1253,17 @@ def _ruled_grids(drawings):
         if len(rows) >= 2 and len({tuple(round(cell[0], 1) for cell in row) for row in rows}) == 1:
             top, bottom = rows[0][0][1], rows[-1][0][3]
             if any(top + 2 < hy < bottom - 2 and hx0 >= left - 2 and hx1 <= right + 2
-                   and (hx1 - hx0) < (right - left) - 4 for hx0, hx1, hy in raw_h):
+                   and (hx1 - hx0) < (right - left) - 4 for hx0, hx1, hy in merged_h):
                 return
             grids.append(((left, top, right, bottom), rows))
 
     for left, right, ys in h_groups:
         rows = []
-        stops = _merge_ys(ys, tol=1.0)
+        stops = _merge_ys(ys, tol=1.2)
         for top, bottom in zip(stops, stops[1:]):
-            columns = sorted(x for x, segments in vertical if left - 1.0 <= x <= right + 1.0
-                             and any(start <= top + 1.0 and end >= bottom - 1.0 for start, end in segments))
-            if len(columns) < 3 or abs(columns[0] - left) > 1.0 or abs(columns[-1] - right) > 1.0:
+            columns = sorted(x for x, segments in vertical if left - 1.5 <= x <= right + 1.5
+                             and any(start <= top + 1.5 and end >= bottom - 1.5 for start, end in segments))
+            if len(columns) < 3 or abs(columns[0] - left) > 1.5 or abs(columns[-1] - right) > 1.5:
                 save_grid(left, right, rows)
                 rows = []
                 continue
@@ -1079,8 +1321,12 @@ def _horizontal_rules(page, drawings):
             continue
         col = d.get("color")
         visible_stroke = col is None or min(col) < 0.985
+        # Skip straight edges belonging to a closed non-shaded rounded-corner card box so
+        # stacked outlined cards are not mistaken for horizontal table rules.
+        r_box = d["rect"]
+        rounded_card = not shaded and r_box.height > 2.5 and any(it[0] == "c" for it in d["items"])
         for it in d["items"]:
-            if it[0] == "l" and visible_stroke:
+            if it[0] == "l" and visible_stroke and not rounded_card:
                 a, b = it[1], it[2]
                 if abs(a.y - b.y) < 0.8 and abs(a.x - b.x) >= 40:
                     segs.append((min(a.x, b.x), max(a.x, b.x), (a.y + b.y) / 2))
@@ -1220,25 +1466,239 @@ def _extract_detected_table(page, t, spans, D, warnings, rules=()):
     return _build_text_table(page, t.bbox, cols, spans, D, warnings, rules, adopt_right=True)
 
 
+def _shaded_band_tables(page, drawings, words, taken):
+    """Zebra-striped or shaded-band borderless tables: a dark header band plus alternating
+    shaded/unshaded row bands (either full-width row fills or touching per-cell fills) with
+    multi-column text. Returns [(bbox, cell_rows, cols)]."""
+    area = page.rect.width * page.rect.height
+    rects = []                                     # (x0, y0, x1, y1, fill_lum)
+    for d in drawings:
+        fill = d.get("fill")
+        if fill is None or min(fill) >= 0.985:
+            continue
+        op = d.get("fill_opacity")
+        if op is not None and op < 0.1:
+            continue
+        r = d["rect"]
+        if r.width < 30 or r.height < 8 or r.height > 0.35 * page.rect.height \
+                or r.width * r.height > 0.5 * area:
+            continue
+        lum = 0.299 * fill[0] + 0.587 * fill[1] + 0.114 * fill[2]
+        cand = (r.x0, r.y0, r.x1, r.y1, lum)
+        if any(all(abs(a - b) <= 1.5 for a, b in zip(cand[:4], o[:4])) for o in rects):
+            continue
+        rects.append(cand)
+    if not rects:
+        return []
+
+    # Merge horizontally touching filled rects on the same row into full bands.
+    rects.sort(key=lambda r: (round(r[1]), r[0]))
+    row_groups: list[list[tuple]] = []
+    for r in rects:
+        placed = False
+        for g in row_groups:
+            if abs(g[0][1] - r[1]) <= 2.0 and abs(g[0][3] - r[3]) <= 2.0:
+                g.append(r)
+                placed = True
+                break
+        if not placed:
+            row_groups.append([r])
+
+    bands = []                                     # (x0, y0, x1, y1, lum, cell_xs)
+    for g in row_groups:
+        g.sort(key=lambda r: r[0])
+        cur = [g[0]]
+        for r in g[1:]:
+            if r[0] <= cur[-1][2] + 2.5 and abs(r[4] - cur[-1][4]) <= 0.15:
+                cur.append(r)
+            else:
+                xs = [cur[0][0]] + [c[2] for c in cur]
+                bands.append((xs[0], min(c[1] for c in cur), xs[-1], max(c[3] for c in cur), cur[0][4], xs))
+                cur = [r]
+        xs = [cur[0][0]] + [c[2] for c in cur]
+        bands.append((xs[0], min(c[1] for c in cur), xs[-1], max(c[3] for c in cur), cur[0][4], xs))
+
+    # Group vertically aligned full-table-width bands with matching (x0, x1).
+    aligned_groups: list[list] = []                # [x0, x1, [bands]]
+    for b in bands:
+        if b[2] - b[0] < 150:
+            continue
+        for ag in aligned_groups:
+            if abs(ag[0] - b[0]) <= 4.0 and abs(ag[1] - b[2]) <= 4.0:
+                ag[2].append(b)
+                break
+        else:
+            aligned_groups.append([b[0], b[2], [b]])
+
+    found = []
+    for gx0, gx1, gbands in aligned_groups:
+        gbands.sort(key=lambda b: b[1])
+        h_stroked = _stroked_h_lines(drawings, min_len=120.0)
+        # Split into contiguous table runs whenever a large vertical gap separates bands,
+        # or when a darker header band restarts a new table (e.g. a second table below).
+        runs: list[list] = [[gbands[0]]]
+        for b in gbands[1:]:
+            prev = runs[-1][-1]
+            gap = b[1] - prev[3]
+            first_lum = runs[-1][0][4]
+            new_header = b[4] < 0.5 and len(runs[-1]) >= 2 and abs(b[4] - prev[4]) >= 0.2
+            if gap > 100.0 or gap < -2.0 or new_header:
+                runs.append([b])
+                continue
+            # Also split if a gap contains a heading or full-width prose line (e.g. a callout
+            # box above or below a table on the same left/right margins).
+            if gap > 4.0:
+                gap_words = [w for w in words
+                             if gx0 - 2 <= (w[0] + w[2]) / 2 <= gx1 + 2
+                             and prev[3] < (w[1] + w[3]) / 2 < b[1]]
+                if gap_words and b[4] < 0.5 and first_lum > 0.7:
+                    # A light callout box above a dark table header: start a fresh run at the header!
+                    runs.append([b])
+                    continue
+                # If the gap or the band below breaks the multi-column layout of the preceding
+                # full-width table (e.g. a heading + callout box below a table), stop the run.
+                if len(run_so_far := runs[-1]) >= 2 and len(b[5]) <= 2 and len(run_so_far[0][5]) <= 2:
+                    cur_words = [w for w in words
+                                 if gx0 - 2 <= (w[0] + w[2]) / 2 <= gx1 + 2
+                                 and run_so_far[0][1] <= (w[1] + w[3]) / 2 <= prev[3]]
+                    cur_cols = _gap_columns(cur_words, min_gap=10.0)
+                    if len(cur_cols) >= 2:
+                        # Check if a gap line straddles an interior column divider with normal word spacing
+                        gap_breaks = False
+                        if gap_words:
+                            gw_x = sorted(gap_words, key=lambda w: w[0])
+                            col_divs = [c - 2.0 for c in cur_cols[1:]]
+                            gap_breaks = any(
+                                w[0] < cx - 3 and w[2] > cx + 3 for w in gw_x for cx in col_divs
+                            ) or any(
+                                abs((w1[1] + w1[3]) / 2 - (w2[1] + w2[3]) / 2) <= 4.0
+                                and w1[2] <= cx + 3 and w2[0] >= cx - 3 and w2[0] - w1[2] < 8.0
+                                for w1, w2 in zip(gw_x, gw_x[1:]) for cx in col_divs
+                            )
+                        ext_words = [w for w in words
+                                     if gx0 - 2 <= (w[0] + w[2]) / 2 <= gx1 + 2
+                                     and run_so_far[0][1] <= (w[1] + w[3]) / 2 <= b[3]]
+                        if gap_breaks or len(_gap_columns(ext_words, min_gap=10.0)) < 2:
+                            runs.append([b])
+                            continue
+            runs[-1].append(b)
+
+        for run in runs:
+            if len(run) < 2:
+                continue
+            # Require either a darker header band, or touching multi-cell fills, or >=3 bands.
+            has_dark_hdr = run[0][4] < 0.6 and run[1][4] - run[0][4] >= 0.15
+            has_cells = len(run[0][5]) >= 3 and all(
+                len(b[5]) == len(run[0][5]) and all(abs(a - c) <= 3.0 for a, c in zip(b[5], run[0][5]))
+                for b in run
+            )
+            if not (has_dark_hdr or has_cells or len(run) >= 3):
+                continue
+            # Build row y-bands (shaded bands + populated alternating white gaps).
+            row_ys = []
+            for idx, b in enumerate(run):
+                if idx > 0:
+                    gy0, gy1 = run[idx - 1][3], b[1]
+                    if gy1 - gy0 >= 8.0:
+                        gw = [w for w in words
+                              if gx0 - 2 <= (w[0] + w[2]) / 2 <= gx1 + 2
+                              and gy0 < (w[1] + w[3]) / 2 < gy1]
+                        if gw:
+                            row_ys.append((gy0, gy1))
+                row_ys.append((b[1], b[3]))
+            if len(row_ys) < 2:
+                continue
+
+            # Determine column boundaries: explicit touching cell splits if present, else gaps.
+            y_top, y_bot = row_ys[0][0], row_ys[-1][1]
+            inside = [w for w in words
+                      if gx0 - 2 <= (w[0] + w[2]) / 2 <= gx1 + 2
+                      and y_top <= (w[1] + w[3]) / 2 <= y_bot]
+            if not inside:
+                continue
+            if has_cells:
+                xs = list(run[0][5])
+            else:
+                cols = _gap_columns(inside, min_gap=10.0)
+                if len(cols) < 2:
+                    continue
+                xs = [gx0] + [c - 2.0 for c in cols[1:]] + [gx1]
+
+            # Check for one trailing unshaded alternating white row immediately below the last
+            # shaded band (common in zebra tables with an even number of body rows).
+            # If a stroked horizontal border closes y_bot AND no further closing horizontal rule
+            # sits below it for a trailing row, the table ends right at y_bot.
+            row_hs = sorted(y1 - y0 for y0, y1 in row_ys)
+            med_h = row_hs[len(row_hs) // 2]
+            max_tail = max(45.0, 2.2 * med_h)
+            matching_h = [hy for hx0, hx1, hy, _ in h_stroked if hx0 <= gx0 + 4 and hx1 >= gx1 - 4]
+            has_rule_at_bot = any(abs(hy - y_bot) <= 1.5 for hy in matching_h)
+            next_closing_rule = min((hy for hy in matching_h if y_bot + 10.0 <= hy <= y_bot + max_tail),
+                                    default=None)
+            closed_bottom = has_rule_at_bot and next_closing_rule is None
+            has_white_gaps = len(row_ys) > len(run)
+            if (has_white_gaps or has_dark_hdr) and not closed_bottom:
+                tail_limit = next_closing_rule if next_closing_rule is not None else (y_bot + max_tail)
+                below = [w for w in words
+                         if gx0 - 2 <= (w[0] + w[2]) / 2 <= gx1 + 2
+                         and y_bot < (w[1] + w[3]) / 2 <= tail_limit]
+                if below:
+                    # Group below words into visual lines top-down; stop at the first gap > 12pt
+                    # unless enclosed by an explicit closing rule (multi-line trailing row).
+                    blines = []
+                    for w in sorted(below, key=lambda w: ((w[1] + w[3]) / 2, w[0])):
+                        mid = (w[1] + w[3]) / 2
+                        if blines and abs(mid - blines[-1][0]) <= 3.5:
+                            blines[-1][1].append(w)
+                        else:
+                            blines.append([mid, [w]])
+                    tail_words = []
+                    prev_y1 = y_bot
+                    for _, ws in blines:
+                        ly0 = min(w[1] for w in ws)
+                        ly1 = max(w[3] for w in ws)
+                        if next_closing_rule is None and ly0 - prev_y1 > 12.0:
+                            break
+                        ws_x = sorted(ws, key=lambda w: w[0])
+                        crosses = any(w[0] < cx - 3 and w[2] > cx + 3 for w in ws_x for cx in xs[1:-1])
+                        straddles = any(
+                            a[2] <= cx + 3 and b[0] >= cx - 3 and b[0] - a[2] < 8.0
+                            for a, b in zip(ws_x, ws_x[1:]) for cx in xs[1:-1]
+                        )
+                        if crosses or straddles:
+                            tail_words = []
+                            break
+                        tail_words.extend(ws)
+                        prev_y1 = max(prev_y1, ly1)
+                    if tail_words:
+                        t_cols = {max((i for i, c in enumerate(xs[:-1]) if c - 2 <= (w[0] + w[2]) / 2), default=0)
+                                  for w in tail_words}
+                        if len(t_cols) >= 2:
+                            new_bot = next_closing_rule if next_closing_rule is not None \
+                                else (max(w[3] for w in tail_words) + 2.0)
+                            row_ys.append((y_bot, new_bot))
+                            y_bot = new_bot
+                            inside.extend(tail_words)
+
+            bbox = (gx0, y_top, gx1, y_bot)
+            if any(_center_in(bbox, t) or _center_in(t, bbox) for t in taken):
+                continue
+            used_cols = {max((i for i, c in enumerate(xs[:-1]) if c - 2 <= (w[0] + w[2]) / 2), default=0)
+                         for w in inside}
+            if len(used_cols) < 2:
+                continue
+            cell_rows = [[(xs[i], ry0, xs[i + 1], ry1) for i in range(len(xs) - 1)]
+                         for ry0, ry1 in row_ys]
+            found.append((bbox, cell_rows, xs[:-1]))
+    return found
+
+
 def _vertical_rule_tables(drawings, words, taken):
     """Tables drawn with aligned vertical rules — including vertical-only parts lists
     (stacked row segments) and open-sided ruled tables (no outer left/right borders,
     possibly with vertically merged rowspan cells).
     Returns [(bbox, cell_rows_or_none, cols)]."""
-    raw_v = []
-    for d in drawings:
-        if d["type"] == "f":
-            continue
-        col = d.get("color")
-        if col is not None and min(col) >= 0.985:
-            continue
-        for it in d["items"]:
-            if it[0] != "l":
-                continue
-            a, b = it[1], it[2]
-            if abs(a.x - b.x) <= 1.0 and abs(a.y - b.y) >= 6.0:
-                y0, y1 = sorted((a.y, b.y))
-                raw_v.append(((a.x + b.x) / 2, y0, y1))
+    _, _, raw_v = _grid_segments(drawings)
     if not raw_v:
         return []
     h_lines = _stroked_h_lines(drawings)
@@ -1537,6 +1997,16 @@ def _extract_table(page, bounds, cell_rows, spans, D, warnings, rules=(), drawin
                 before = prior_word[4]
                 if prior_span and prior_span["text"].rstrip().endswith(before):
                     before += prior_span["text"][len(prior_span["text"].rstrip()):]
+                if before == before.rstrip():
+                    # Handle 1-char-per-span PDFs (e.g. browser prints) where the trailing space
+                    # sits in its own span at the end of the source line.
+                    try:
+                        src_line = D.pages[page.number]["blocks"][prior_word[5]]["lines"][prior_word[6]]
+                        lt = _line_text(src_line)
+                        if lt != lt.rstrip() and lt.rstrip().endswith(before):
+                            before += " "
+                    except (IndexError, KeyError):
+                        pass
                 font_size = prior_span["size"] if prior_span else D.body_size
                 full = prior_word[2] >= cell[2] - 2 * font_size
                 where = " table-cell"
@@ -1658,6 +2128,15 @@ def _visual_rows(lines, gap):
 
 def _looks_like_code(D: _Doc, lines) -> bool:
     texts = [_line_text(l).strip() for l in lines if _line_text(l).strip()]
+    if not texts:
+        return False
+    sps = _nonblank_spans(lines)
+    if not sps:
+        return False
+    # Dedicated monospace blocks (in a document whose body is proportional) are code/query
+    # listings even when they contain CJK search terms, long lines, or ellipses ("...").
+    if not _is_mono_font(D.body_sig[0]) and all(_is_mono(sp) for sp in sps):
+        return len(texts) >= 2 or any(ch in texts[0] for ch in ("\\", "/", "=", "_", "{", "}", "[", "]", " -"))
     if len(texts) < 3 or any(_BULLET_RE.match(t) for t in texts):
         return False
     # enumerated items (①, 가., 1.) and CJK prose in a non-body font are text, not code
@@ -1667,7 +2146,6 @@ def _looks_like_code(D: _Doc, lines) -> bool:
         return False
     if any(t.endswith(".") for t in texts):
         return False
-    sps = _nonblank_spans(lines)
     return all((sp["font"], sp["color"]) != D.body_sig for sp in sps)
 
 
@@ -1827,6 +2305,36 @@ def _merge_inline_blocks(blocks, fills, regions):
                     max(l["bbox"][2] for l in all_lines),
                     max(l["bbox"][3] for l in all_lines),
                 ))
+                continue
+        out.append(b)
+    return out
+
+
+def _merge_mono_blocks(D: "_Doc", blocks, regions):
+    """Coalesce vertically consecutive monospace-only blocks (e.g. code/query listings where
+    the PDF writer emitted each line as its own block) into one code block."""
+    if _is_mono_font(D.body_sig[0]):
+        return blocks
+
+    def is_mono_block(b) -> bool:
+        if b["type"] or any(_center_in(b["bbox"], g) for g in regions):
+            return False
+        sps = _nonblank_spans(b["lines"])
+        return bool(sps) and all(_is_mono(sp) for sp in sps)
+
+    out = []
+    for b in blocks:
+        prev = out[-1] if out else None
+        if prev is not None and is_mono_block(prev) and is_mono_block(b):
+            pl = [l for l in prev["lines"] if _line_text(l).strip()][-1]
+            nl = [l for l in b["lines"] if _line_text(l).strip()][0]
+            size = max(sp["size"] for sp in pl["spans"])
+            nsize = max(sp["size"] for sp in nl["spans"])
+            if abs(size - nsize) < 0.8 and -2 <= nl["bbox"][1] - pl["bbox"][3] < 2.2 * size:
+                bb = prev["bbox"]
+                out[-1] = dict(prev, lines=prev["lines"] + b["lines"],
+                               bbox=(min(bb[0], b["bbox"][0]), bb[1],
+                                     max(bb[2], b["bbox"][2]), max(bb[3], b["bbox"][3])))
                 continue
         out.append(b)
     return out
@@ -2022,19 +2530,33 @@ def _panel_order(items, panels):
         return (it["x"], it["y"], max(it.get("x1", it["x"] + 1), it["x"] + 1),
                 max(it.get("y1", it["y"] + 1), it["y"] + 1))
 
-    def box_of(it):
+    # Group items by top-level (outermost) panels so nested sub-cards inside side-by-side
+    # cards stay together as one card instead of interleaving row-by-row across cards, while
+    # still tagging each item with its smallest enclosing box so sub-card quotes stay separate.
+    top_panels = [p for p in panels
+                  if not any(_inside(p, q, tol=3) and not all(abs(a - b) <= 2 for a, b in zip(p, q))
+                             for q in panels)]
+
+    def smallest_box(it):
         x0, y0, x1, y1 = rect(it)
         hits = [p for p in panels if p[0] - 3 <= x0 and x1 <= p[2] + 3 and p[1] - 3 <= y0 and y1 <= p[3] + 3]
         return min(hits, key=lambda p: (p[2] - p[0]) * (p[3] - p[1])) if hits else None
 
+    def outer_box(it):
+        x0, y0, x1, y1 = rect(it)
+        hits = [p for p in top_panels if p[0] - 3 <= x0 and x1 <= p[2] + 3 and p[1] - 3 <= y0 and y1 <= p[3] + 3]
+        return min(hits, key=lambda p: (p[2] - p[0]) * (p[3] - p[1])) if hits else None
+
     members, units = {}, []
     for it in items:
-        box = box_of(it)
-        if box is None:
+        sbox = smallest_box(it)
+        if sbox is not None:
+            it["box"] = panels.index(sbox)
+        obox = outer_box(it)
+        if obox is None:
             units.append((rect(it), [it]))
         else:
-            it["box"] = panels.index(box)
-            members.setdefault(box, []).append(it)
+            members.setdefault(obox, []).append(it)
     for box, its in members.items():
         inner = _xy_cut([(rect(it), it) for it in its])
         units.append((box, inner))
@@ -2043,7 +2565,8 @@ def _panel_order(items, panels):
 
 def _merge_inline_headings(items):
     """Merge adjacent headings on the same baseline (e.g. a number in 20pt followed by a
-    title in 14pt on one line) into a single heading using the more prominent level."""
+    title in 14pt on one line, or a circular numbered badge immediately left of a heading)
+    into a single heading using the more prominent level."""
     out = []
     for it in items:
         if it["kind"] == "heading":
@@ -2070,7 +2593,27 @@ def _merge_inline_headings(items):
             if merged:
                 continue
         out.append(it)
-    return out
+
+    # Also fold a standalone numeric badge ("1", "**2**") sitting immediately to the left of a
+    # heading on the same baseline into that heading.
+    drop = set()
+    for i, it in enumerate(out):
+        if it["kind"] != "para" or "\n" in it["text"]:
+            continue
+        raw = it["text"].strip("*").strip()
+        if not re.fullmatch(r"\d{1,2}", raw):
+            continue
+        for j, h in enumerate(out):
+            if j == i or h["kind"] != "heading" or h["level"] < 1 or h.get("callout"):
+                continue
+            h_min = min(it["y1"] - it["y"], h["y1"] - h["y"])
+            ov = min(it["y1"], h["y1"]) - max(it["y"], h["y"])
+            if h_min > 0 and ov >= 0.45 * h_min and 0 <= h["x"] - it.get("x1", it["x"]) <= 30:
+                h["text"] = f"{raw} {h['text']}".strip()
+                h["x"] = min(h["x"], it["x"])
+                drop.add(i)
+                break
+    return [it for i, it in enumerate(out) if i not in drop]
 
 
 _SPACING_MOD_RE = re.compile(r"[^\W\d_][\u02d8-\u02dd]|[\u02d8-\u02dd][^\W\d_]")
@@ -2090,11 +2633,13 @@ def convert(pdf_bytes: bytes, options: Options | None = None) -> Result:
         spans = [sp for b in d["blocks"] if not b["type"] for l in b["lines"] for sp in l["spans"]]
         drawings = D.drawings[pno]
         regions = []
-        ruled, rules, vruled, detected, fallback, _, panels, side_by_side, all_boxes = D.page_tables[pno]
-        # explicit ruled grids and vertical-rule tables use their drawn columns; other detected
-        # tables use text geometry; horizontal-rule tables are found here when no detector did
+        ruled, rules, vruled, banded, detected, fallback, _, panels, side_by_side, all_boxes = D.page_tables[pno]
+        # explicit ruled grids, vertical-rule tables, and shaded-band zebra tables use their
+        # drawn columns; other detected tables use text geometry; horizontal-rule tables are
+        # found here when no detector did
         jobs = [(b, c, "ruled") for b, c in ruled] \
             + [(b, (cells, cols), "vruled") for b, cells, cols in vruled] \
+            + [(b, (cells, cols), "vruled") for b, cells, cols in banded] \
             + [(t.bbox, t, "detected") for t in detected] \
             + [(b, c, "rules") for b, c in fallback]
         # separate boxes set side by side (cards on a slide) are a layout, not a table
@@ -2135,6 +2680,7 @@ def convert(pdf_bytes: bytes, options: Options | None = None) -> Result:
             D.measure_columns(pno, bands, regions + fills)
         page_blocks = list(_split_column_blocks(d["blocks"], bands))
         page_blocks = _merge_inline_blocks(page_blocks, fills, regions)
+        page_blocks = _merge_mono_blocks(D, page_blocks, regions)
         for b in _merge_wrapped_blocks(D, pno, page_blocks, fills, regions):
             bb = b["bbox"]
             if b["type"] == 1:
@@ -2198,7 +2744,8 @@ def convert(pdf_bytes: bytes, options: Options | None = None) -> Result:
                                        end_full=D._is_full(pno, gl[-1]),
                                        level=lv,
                                        text=spans_to_md(gl, markup=False, separator=separator), callout=callout))
-                elif not callout and _looks_like_code(D, gl):
+                elif (not callout or (not _is_mono_font(D.body_sig[0]) and all(_is_mono(sp) for sp in _nonblank_spans(gl)))) \
+                        and _looks_like_code(D, gl):
                     items.append(dict(kind="code", y=y, x=x, x1=max(l["bbox"][2] for l in gl),
                                        y1=gl[-1]["bbox"][3], text=_code_md(gl)))
                 else:
@@ -2348,7 +2895,14 @@ def _postprocess(blocks, D: _Doc, opts: Options, res: Result):
                 b["y"] > prev["y"] + 0.4 * D.body_size and -0.5 * D.body_size <= vgap < D.body_size * 0.8)
             close = same_page and abs(prev["x"] - b["x"]) <= 3 and vclose
             page_break = b["first_on_page"] and prev.get("end_page", prev["page"]) == b["page"] - 1
-            if (close or page_break) and (
+            if (close or page_break) and prev.get("end_full") and re.search(r"https?://\S+$", a) \
+                    and not prev.get("end_space") and not _ITEM_RE.match(c) \
+                    and not c.startswith(("-", "[", "(")) \
+                    and re.match(r"^[A-Za-z0-9%._~:/?#\[\]@!$&'()*+,;=-]+", c):
+                merged = a + c
+                if not _joins_without_space(a):
+                    D.break_decisions[(prev.get("end_page", prev["page"]) - 1, "cjk", *_edge_tokens(a, c))] = ""
+            elif (close or page_break) and (
                     re.search(r"[A-Za-z0-9,;:\-–(]$", a) or (prev.get("end_full") and a.endswith("."))) \
                     and re.match(r"[a-z(]", c):
                 if _hyphen_candidate(a, c) and D.hyphen_break(prev.get("end_page", prev["page"]) - 1, a, c, res.warnings):
@@ -2367,11 +2921,16 @@ def _postprocess(blocks, D: _Doc, opts: Options, res: Result):
                 else:                                   # no trailing-space evidence in this PDF
                     sep = D.cjk_break(prev.get("end_page", prev["page"]) - 1, a, c, res.warnings)
                 merged = a + sep + c
-            elif prev["page"] == b["page"] and re.match(r"(\[\d+\]|\d+\.)\s", a) \
+            elif prev["page"] == b["page"] and re.match(r"(\[\d+\]|\d+\.|-)\s", a) \
                     and not re.match(r"\[\d|\d+\.\s|[-#>|]", c) \
                     and 4 < b["x"] - prev["x"] < 40 and -2 <= b["y"] - prev.get("y1", b["y"]) < D.body_size * 0.9:
-                # hanging-indent continuation (references, numbered items)
-                if _hyphen_candidate(a, c) and D.hyphen_break(prev["page"] - 1, a, c, res.warnings):
+                # hanging-indent continuation (references, numbered items, bulleted items)
+                if re.search(r"https?://\S+$", a) and not prev.get("end_space") \
+                        and re.match(r"^[A-Za-z0-9%._~:/?#\[\]@!$&'()*+,;=-]+", c):
+                    merged = a + c
+                    if not _joins_without_space(a):
+                        D.break_decisions[(prev["page"] - 1, "cjk", *_edge_tokens(a, c))] = ""
+                elif _hyphen_candidate(a, c) and D.hyphen_break(prev["page"] - 1, a, c, res.warnings):
                     merged = a[:-1] + c
                 elif prev.get("end_full") and _CJK_END.search(a) and _CJK_START.match(c):
                     if D.wrap_kept or prev.get("end_space"):
@@ -2533,7 +3092,7 @@ def verify(pdf_bytes: bytes, markdown: str, D: _Doc | None = None, omitted=()) -
             same_block_first_indent = prev_pno == pno and prev_bno == bno \
                 and 3 < prev["bbox"][0] - line["bbox"][0] < 40
             hanging = prev_pno == pno and 4 < line["bbox"][0] - prev["bbox"][0] < 40 \
-                and bool(re.match(r"^\s*(?:\[\d+\]|\d+\.)\s", previous_text)) \
+                and bool(re.match(rf"^\s*(?:\[\d+\]|\d+\.|[{BULLETS}-])\s*", previous_text)) \
                 and not _ITEM_RE.match(t)
             aligned = abs(prev["bbox"][0] - line["bbox"][0]) <= 3 or centered \
                 or same_block_first_indent or hanging
