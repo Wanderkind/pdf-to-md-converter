@@ -60,8 +60,14 @@ _ITEM_RE = re.compile(
     "|\\(?[가나다라마바사아자차카타파하][.)]\\s"  # 가. 나. … 하.
     f"|[{BULLETS}※]"                                      # bullets, reference mark
     "|[-–]\\s)")
+_KO_ITEM_RE = re.compile(r"^\s*\(?[가나다라마바사아자차카타파하][.)]\s")
 _REF_ITEM_RE = re.compile(r"^\s*\[\d+\]\s")
 _NUM_ITEM_RE = re.compile(r"^(?:\d{1,2}\. |- )")             # Markdown list items
+_EQ_TAG_RE = re.compile(r"^\(\d+(?:\.\d+)?[a-z]?\)$")
+_NEW_SECTION_RE = re.compile(
+    r"^(?:\d+(?:\.\d+)*[.)]?\s|[Ⅰ-Ⅻ]+[.)]\s|부록\s*\d|(?:Section|Chapter|Part|Appendix)\s)",
+    re.IGNORECASE,
+)
 
 # Pictograph fonts store symbols under single-byte codes; map the common ones to Unicode.
 _WINGDINGS = {
@@ -151,14 +157,15 @@ def _style(sp) -> str:
 
 
 def _span_gap(prev_sp, sp) -> bool:
-    """True when two adjacent spans on one line have a visible horizontal gap."""
+    """True when two adjacent spans on one line have a visible horizontal gap (or wrap
+    backwards to a stacked sub-expression)."""
     if prev_sp is None:
         return False
     pb, cb = prev_sp.get("bbox"), sp.get("bbox")
     if not pb or not cb:
         return False
     size = min(prev_sp.get("size", 10), sp.get("size", 10))
-    return cb[0] - pb[2] > max(1.0, 0.15 * size)
+    return cb[0] - pb[2] > max(1.0, 0.15 * size) or cb[0] < pb[0] - 2.0
 
 
 def _line_text(line) -> str:
@@ -523,8 +530,35 @@ class _Doc:
         self.break_decisions = {}       # (page, kind, left, right) -> decision, reused by verify()
         self.running = self._find_running() if opts.drop_running_text else set()
         self.column_edges = {}
+        self.table_warnings: list[str] = []
+        self.page_tables: list[tuple] = []
+        self._detect_tables()
         self._measure_pages()
         self._analyze_fonts()
+
+    def _detect_tables(self):
+        """Run table geometry detection once per page so both font analysis (excluding table
+        interiors from body-size estimation) and page conversion reuse the same regions."""
+        for pno, page in enumerate(self.doc):
+            drawings = self.drawings[pno]
+            try:
+                found = page.find_tables(**_FIND_TABLES_KW).tables
+            except Exception as e:  # pragma: no cover - defensive
+                found = []
+                self.table_warnings.append(f"page {pno + 1}: table detection failed ({e})")
+            ruled = _ruled_grids(drawings)
+            rules = _horizontal_rules(page, drawings)
+            page_words = self.words(pno)
+            vruled = _vertical_rule_tables(drawings, page_words, [b for b, _ in ruled])
+            claimed = [b for b, _ in ruled] + [b for b, _, _ in vruled]
+            detected = [t for t in found
+                        if not _is_vector_diagram(t, drawings)
+                        and not any(_center_in(t.bbox, bounds) or _center_in(bounds, t.bbox)
+                                    for bounds in claimed)]
+            taken = claimed + [t.bbox for t in detected]
+            fallback = _rule_bounded_tables(page, rules, page_words, taken)
+            all_bboxes = taken + [b for b, _ in fallback]
+            self.page_tables.append((ruled, rules, vruled, detected, fallback, all_bboxes))
 
     def words(self, pno: int):
         w = self.page_words[pno]
@@ -714,10 +748,13 @@ class _Doc:
         return _norm_running(text) in self.running or _norm_numbered(text) in self.running
 
     def _analyze_fonts(self):
-        chars = collections.Counter()
-        sig = collections.Counter()
+        chars_body = collections.Counter()
+        sig_body = collections.Counter()
+        chars_all = collections.Counter()
+        sig_all = collections.Counter()
         heads = collections.defaultdict(set)
         for pno, (page, d) in enumerate(zip(self.doc, self.pages)):
+            t_bboxes = self.page_tables[pno][5] if pno < len(self.page_tables) else ()
             for b in d["blocks"]:
                 if b["type"]:
                     continue
@@ -725,10 +762,21 @@ class _Doc:
                     sps = [sp for sp in l["spans"] if sp["text"].strip()]
                     if not sps or self.is_running(page, l):
                         continue
+                    in_table = any(_center_in(l["bbox"], r) for r in t_bboxes)
                     for sp in sps:
                         n = len(sp["text"].strip())
-                        chars[round(sp["size"] * 2) / 2] += n
-                        sig[(sp["font"], sp["color"])] += n
+                        sz = round(sp["size"] * 2) / 2
+                        sg = (sp["font"], sp["color"])
+                        chars_all[sz] += n
+                        sig_all[sg] += n
+                        if not in_table:
+                            chars_body[sz] += n
+                            sig_body[sg] += n
+        # Prefer non-table prose for body font size so dense small-font appendix tables do not
+        # shrink body_size and turn normal prose into headings.
+        use_body = sum(chars_body.values()) >= 50
+        chars = chars_body if use_body else chars_all
+        sig = sig_body if use_body else sig_all
         self.body_size = chars.most_common(1)[0][0] if chars else 10.0
         self.body_sig = sig.most_common(1)[0][0] if sig else ("", 0)
         # A standalone large line at the very bottom of the last page with nothing after it
@@ -749,11 +797,15 @@ class _Doc:
                         and not has_img_after(tail["bbox"][1]):
                     self.signoffs.add(id(tail))
         for pno, (page, d) in enumerate(zip(self.doc, self.pages)):
+            t_bboxes = self.page_tables[pno][5] if pno < len(self.page_tables) else ()
             for b in d["blocks"]:
                 if b["type"]:
                     continue
+                prose_block = self._is_nonbold_prose_block(b["lines"])
                 for l in b["lines"]:
-                    if id(l) in self.signoffs:
+                    if id(l) in self.signoffs or any(_center_in(l["bbox"], r) for r in t_bboxes):
+                        continue
+                    if prose_block and not all(_is_bold(s) for s in _nonblank_spans([l])):
                         continue
                     size = self._heading_size([l])
                     if size is not None:
@@ -787,6 +839,20 @@ class _Doc:
         median = rest[len(rest) // 2] if rest else 0
         self.has_cover = self.title_size is not None and bool(rest) and self.page_chars[0] < 0.4 * median
 
+    def _is_nonbold_prose_block(self, lines) -> bool:
+        """True when a multi-line non-bold block reads like wrapped prose rather than a heading."""
+        nonblank = [l for l in lines if _line_text(l).strip()]
+        if len(nonblank) < 2:
+            return False
+        sps = _nonblank_spans(nonblank)
+        if not sps or all(_is_bold(s) for s in sps):
+            return False
+        max_size = max(s["size"] for s in sps)
+        if max_size >= self.body_size * 1.5:
+            return False
+        texts = [_line_text(l).strip() for l in nonblank]
+        return any(re.search(r"[.,;:]$", t) for t in texts) or sum(len(t) for t in texts) > 60
+
     def _heading_size(self, lines):
         """Rounded font size if the line(s) look like a heading, else None.
         Bold text larger than the body counts; so does short, clearly larger, upright text
@@ -794,15 +860,15 @@ class _Doc:
         sps = _nonblank_spans(lines)
         if not sps:
             return None
-        size = max(s["size"] for s in sps)
-        if size <= self.body_size * 1.1:
+        rsize = round(max(s["size"] for s in sps) * 2) / 2
+        if rsize <= self.body_size * 1.08:
             return None
         if not all(_is_bold(s) for s in sps):
             text = "".join(_line_text(l) for l in lines).strip()
-            if any(_is_italic(s) for s in sps) or size < self.body_size * 1.2 \
+            if any(_is_italic(s) for s in sps) or rsize < self.body_size * 1.2 \
                     or len(text) > 60 or re.search(r"[.,;:]$", text):
                 return None
-        return round(size * 2) / 2
+        return rsize
 
     def heading_level(self, line_or_lines):
         lines = line_or_lines if isinstance(line_or_lines, list) else [line_or_lines]
@@ -834,49 +900,105 @@ def _stroked_h_lines(drawings, min_len=20.0):
 
 def _ruled_grids(drawings):
     """Use drawn boundaries when they explicitly describe a complete ruled grid."""
-    horizontal = collections.defaultdict(set)
-    vertical = collections.defaultdict(list)
-    all_h = []
+    raw_h = []
+    raw_v = []
     for drawing in drawings:
         if drawing["type"] == "f":
+            continue
+        col = drawing.get("color")
+        if col is not None and min(col) >= 0.985:
             continue
         for item in drawing["items"]:
             if item[0] != "l":
                 continue
             first, last = item[1:]
-            x0, x1 = sorted((round(first.x, 1), round(last.x, 1)))
-            y0, y1 = sorted((round(first.y, 1), round(last.y, 1)))
-            if y0 == y1 and x1 - x0 >= 30:
-                horizontal[x0, x1].add(y0)
-                all_h.append((x0, x1, y0))
-            elif x0 == x1 and y1 - y0 >= 6:
-                vertical[x0].append((y0, y1))
+            x0, x1 = sorted((first.x, last.x))
+            y0, y1 = sorted((first.y, last.y))
+            if abs(y1 - y0) <= 0.5 and x1 - x0 >= 30:
+                raw_h.append((x0, x1, (y0 + y1) / 2))
+            elif abs(x1 - x0) <= 0.5 and y1 - y0 >= 6:
+                raw_v.append(((x0 + x1) / 2, y0, y1))
+
+    # Cluster horizontal spans with matching (left, right) within 1.0pt (stroke overhang)
+    h_groups: list[list] = []                      # [left, right, [ys]]
+    for x0, x1, y in raw_h:
+        for g in h_groups:
+            if abs(g[0] - x0) <= 1.0 and abs(g[1] - x1) <= 1.0:
+                g[2].append(y)
+                break
+        else:
+            h_groups.append([x0, x1, [y]])
+
+    # Cluster vertical segments by x within 1.0pt
+    v_by_x = collections.defaultdict(list)
+    for x, y0, y1 in raw_v:
+        placed = False
+        for kx in list(v_by_x):
+            if abs(kx - x) <= 1.0:
+                v_by_x[kx].append((x, y0, y1))
+                placed = True
+                break
+        if not placed:
+            v_by_x[x].append((x, y0, y1))
+    vertical = [(sum(s[0] for s in segs) / len(segs), [(s[1], s[2]) for s in segs])
+                for segs in v_by_x.values()]
 
     grids = []
 
     def save_grid(left, right, rows):
         # Leave merged or irregular cells (including partial row-dividing rules for rowspans)
         # to _vertical_rule_tables / the general detector.
-        if len(rows) >= 2 and len({tuple(cell[0] for cell in row) for row in rows}) == 1:
+        if len(rows) >= 2 and len({tuple(round(cell[0], 1) for cell in row) for row in rows}) == 1:
             top, bottom = rows[0][0][1], rows[-1][0][3]
             if any(top + 2 < hy < bottom - 2 and hx0 >= left - 2 and hx1 <= right + 2
-                   and (hx1 - hx0) < (right - left) - 4 for hx0, hx1, hy in all_h):
+                   and (hx1 - hx0) < (right - left) - 4 for hx0, hx1, hy in raw_h):
                 return
             grids.append(((left, top, right, bottom), rows))
 
-    for (left, right), stops in horizontal.items():
+    for left, right, ys in h_groups:
         rows = []
-        stops = sorted(stops)
+        stops = _merge_ys(ys, tol=1.0)
         for top, bottom in zip(stops, stops[1:]):
-            columns = sorted(x for x, segments in vertical.items() if left <= x <= right
-                             and any(start <= top and end >= bottom for start, end in segments))
-            if len(columns) < 3 or columns[0] != left or columns[-1] != right:
+            columns = sorted(x for x, segments in vertical if left - 1.0 <= x <= right + 1.0
+                             and any(start <= top + 1.0 and end >= bottom - 1.0 for start, end in segments))
+            if len(columns) < 3 or abs(columns[0] - left) > 1.0 or abs(columns[-1] - right) > 1.0:
                 save_grid(left, right, rows)
                 rows = []
                 continue
             rows.append([(x0, top, x1, bottom) for x0, x1 in zip(columns, columns[1:])])
         save_grid(left, right, rows)
     return grids
+
+
+def _is_vector_diagram(table, drawings) -> bool:
+    """True when a generic find_tables() hit sits on top of a vector illustration (circles,
+    arcs, diagonal arrows) rather than a real table."""
+    tb = pymupdf.Rect(table.bbox)
+    diags = 0
+    curves = 0
+    for d in drawings:
+        r = d["rect"]
+        if not r.intersects(tb):
+            continue
+        n_c = 0
+        n_axis_l = 0
+        for it in d["items"]:
+            if it[0] == "l":
+                a, b = it[1], it[2]
+                dx, dy = abs(a.x - b.x), abs(a.y - b.y)
+                if dx > 2.0 and dy > 2.0 and (dx * dx + dy * dy) >= 64.0:
+                    diags += 1
+                elif dx <= 1.0 or dy <= 1.0:
+                    n_axis_l += 1
+            elif it[0] == "c":
+                n_c += 1
+        # A circle / arc / plot curve has curves without a 4-sided rounded-rect box.
+        if n_c > 0 and max(r.width, r.height) >= 12.0 and not (n_axis_l == 4 and n_c == 4):
+            curves += 1
+    if diags < 2 and curves < 2:
+        return False
+    has_missing = any(c is None for r in table.rows for c in r.cells)
+    return len(table.rows) <= 3 or has_missing or (diags + curves) >= 6
 
 
 def _horizontal_rules(page, drawings):
@@ -1070,19 +1192,20 @@ def _vertical_rule_tables(drawings, words, taken):
         else:
             x_clusters.append([x, [(x, y0, y1)]])
     runs = []                                      # (x, y0, y1, segment_ys)
-    for x, segs in x_clusters:
+    for _, segs in x_clusters:
         segs.sort(key=lambda s: s[1])
-        cy0, cy1, pts = segs[0][1], segs[0][2], [segs[0][1], segs[0][2]]
-        for _, y0, y1 in segs[1:]:
+        cy0, cy1, pts, xs_run = segs[0][1], segs[0][2], [segs[0][1], segs[0][2]], [segs[0][0]]
+        for sx, y0, y1 in segs[1:]:
             if y0 <= cy1 + 2.5:
                 cy1 = max(cy1, y1)
                 pts.extend((y0, y1))
+                xs_run.append(sx)
             else:
                 if cy1 - cy0 >= 18.0:
-                    runs.append((x, cy0, cy1, _merge_ys(pts, tol=1.5)))
-                cy0, cy1, pts = y0, y1, [y0, y1]
+                    runs.append((sum(xs_run) / len(xs_run), cy0, cy1, _merge_ys(pts, tol=1.5)))
+                cy0, cy1, pts, xs_run = y0, y1, [y0, y1], [sx]
         if cy1 - cy0 >= 18.0:
-            runs.append((x, cy0, cy1, _merge_ys(pts, tol=1.5)))
+            runs.append((sum(xs_run) / len(xs_run), cy0, cy1, _merge_ys(pts, tol=1.5)))
     if not runs:
         return []
     # Group vertical runs that share a vertical band into candidate tables.
@@ -1239,6 +1362,7 @@ def _build_text_table(page, bbox, cols, spans, D, warnings, rules=(), adopt_righ
         if not trailing and _CJK_END.search(text) and _CJK_START.match(current):
             size = sp["size"] if sp else D.body_size
             if last[2] >= col_right - 2 * size and D.wrap_kept and D.wrap_has_spaces:
+                D.break_decisions[(page.number, "cjk", *_edge_tokens(last[4], current))] = ""
                 return text + current                 # full line, PDF keeps spaces at word ends
             return text + D.cjk_break(page.number, text, current, warnings, " table-cell") + current
         return text + " " + current
@@ -1371,6 +1495,8 @@ def _extract_table(page, bounds, cell_rows, spans, D, warnings, rules=(), drawin
                     sep = _wrap_sep(before, current, full and D.wrap_kept, mixed=mixed)
                     if not sep and before != before.rstrip() and not _joins_without_space(before.rstrip()):
                         sep = " "        # the PDF's trailing space is not part of the word-built text
+                    if not sep and before == before.rstrip() and not _joins_without_space(before.rstrip()):
+                        D.break_decisions[(page.number, "cjk", *_edge_tokens(before, current))] = ""
                     text += sep
             text += current
             styles.extend(row_spans)
@@ -1534,6 +1660,85 @@ def _split_items(D: "_Doc", pno: int, lines):
     return groups
 
 
+def _merge_inline_blocks(blocks, fills, regions):
+    """Merge lines or blocks that PyMuPDF split horizontally on the same visual baseline
+    (for example around a tall inline radical or math glyph whose bounding box extends higher
+    than surrounding text)."""
+    def boxes(b):
+        return frozenset(i for i, f in enumerate(fills) if _inside(b["bbox"], f))
+
+    def dom_origin_y(line):
+        ys = [sp["origin"][1] for sp in line["spans"]
+              if sp["text"].strip() and "origin" in sp]
+        if not ys:
+            return (line["bbox"][1] + line["bbox"][3]) / 2
+        ys.sort()
+        return ys[len(ys) // 2]
+
+    def is_single_symbol(line) -> bool:
+        t = _line_text(line).strip()
+        return len(t) == 1 and not t.isalnum()
+
+    def same_row(a, b) -> bool:
+        h_a, h_b = a["bbox"][3] - a["bbox"][1], b["bbox"][3] - b["bbox"][1]
+        h_min = min(h_a, h_b)
+        if h_min <= 0:
+            return False
+        ov = min(a["bbox"][3], b["bbox"][3]) - max(a["bbox"][1], b["bbox"][1])
+        if ov < 0.45 * h_min:
+            return False
+        return abs(dom_origin_y(a) - dom_origin_y(b)) <= 3.5 or is_single_symbol(a) or is_single_symbol(b)
+
+    def join_lines(left_l, right_l):
+        sps = left_l["spans"] + right_l["spans"]
+        return dict(left_l, spans=sps, bbox=(
+            min(left_l["bbox"][0], right_l["bbox"][0]),
+            min(left_l["bbox"][1], right_l["bbox"][1]),
+            max(left_l["bbox"][2], right_l["bbox"][2]),
+            max(left_l["bbox"][3], right_l["bbox"][3]),
+        ))
+
+    # First merge horizontally adjacent same-baseline lines within each block.
+    cleaned = []
+    for b in blocks:
+        if b["type"] or any(_center_in(b["bbox"], g) for g in regions):
+            cleaned.append(b)
+            continue
+        new_lines = []
+        for l in b["lines"]:
+            if not _line_text(l).strip():
+                continue
+            if new_lines and same_row(new_lines[-1], l) \
+                    and -1.0 <= l["bbox"][0] - new_lines[-1]["bbox"][2] <= 12:
+                new_lines[-1] = join_lines(new_lines[-1], l)
+            else:
+                new_lines.append(l)
+        cleaned.append(dict(b, lines=new_lines) if new_lines else b)
+
+    # Next merge a single-line block sitting immediately left of the next block's first line.
+    out = []
+    for b in cleaned:
+        prev = out[-1] if out else None
+        if prev is not None and not prev["type"] and not b["type"] \
+                and not any(_center_in(x["bbox"], g) for x in (prev, b) for g in regions) \
+                and boxes(prev) == boxes(b):
+            plines = [l for l in prev["lines"] if _line_text(l).strip()]
+            blines = [l for l in b["lines"] if _line_text(l).strip()]
+            if len(plines) == 1 and blines and same_row(plines[0], blines[0]) \
+                    and -1.0 <= blines[0]["bbox"][0] - plines[0]["bbox"][2] <= 12:
+                merged_first = join_lines(plines[0], blines[0])
+                all_lines = [merged_first] + blines[1:]
+                out[-1] = dict(b, lines=all_lines, bbox=(
+                    min(l["bbox"][0] for l in all_lines),
+                    min(l["bbox"][1] for l in all_lines),
+                    max(l["bbox"][2] for l in all_lines),
+                    max(l["bbox"][3] for l in all_lines),
+                ))
+                continue
+        out.append(b)
+    return out
+
+
 def _merge_wrapped_blocks(D: "_Doc", pno: int, blocks, fills, regions):
     """Some writers store every line as its own block. Re-join a block to the previous one when
     the previous one ends with a full-width line and this one continues it directly below."""
@@ -1560,16 +1765,23 @@ def _merge_wrapped_blocks(D: "_Doc", pno: int, blocks, fills, regions):
             # Horizontal text scaling changes the font size reported by PyMuPDF.
             similar_size = abs(size - nsize) < 0.6 or abs(heights[0] - heights[1]) < 1
             left = min(l["bbox"][0] for l in prev["lines"] if _line_text(l).strip())
-            ends_sentence = re.search(r"[.!?。！？][\"'”’)\]]*\s*$", _line_text(pl))
+            pt, nt = _line_text(pl), _line_text(nl)
+            ends_sentence = re.search(r"[.!?。！？][\"'”’)\]]*\s*$", pt)
+            # A Korean sentence ending syllable (다. / 가.) wrapped onto the next line is prose,
+            # not a Korean alphabetical list marker, unless the block itself began with one.
+            ko_wrap = bool(_KO_ITEM_RE.match(nt) and _CJK_END.search(pt.rstrip())
+                           and not _KO_ITEM_RE.match(_line_text(first(prev))))
+            not_item = not _ITEM_RE.match(nt) or ko_wrap
             mid_pl = (pl["bbox"][0] + pl["bbox"][2]) / 2
             mid_nl = (nl["bbox"][0] + nl["bbox"][2]) / 2
             centered = abs(mid_pl - mid_nl) <= 3 and abs(mid_pl - D.doc[pno].rect.width / 2) <= 15 \
                 and nl["bbox"][0] > pl["bbox"][0] + 3 and nl["bbox"][2] < pl["bbox"][2] - 3
             aligned = abs(nl["bbox"][0] - left) <= 3 or centered
-            if D._is_full(pno, pl) and not ends_sentence and not _ITEM_RE.match(_line_text(nl)) \
-                    and similar_size \
-                    and -2 <= nl["bbox"][1] - pl["bbox"][3] < 0.8 * size \
-                    and aligned \
+            vgap = nl["bbox"][1] - pl["bbox"][3]
+            vclose = (-2 <= vgap < 0.8 * size) or (
+                nl["bbox"][1] > pl["bbox"][1] + 0.4 * size and -0.5 * size <= vgap < 0.8 * size)
+            if D._is_full(pno, pl) and not ends_sentence and not_item \
+                    and similar_size and vclose and aligned \
                     and D.heading_level(pl) == D.heading_level(nl) and boxes(prev) == boxes(b):
                 bb = prev["bbox"]
                 out[-1] = dict(prev, lines=prev["lines"] + b["lines"],
@@ -1662,7 +1874,7 @@ def convert(pdf_bytes: bytes, options: Options | None = None) -> Result:
     opts = options or Options()
     doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
     D = _Doc(doc, opts)
-    res = Result(markdown="")
+    res = Result(markdown="", warnings=list(D.table_warnings))
     blocks: list[dict] = []          # rendered in order at the end
     figno = 0
     removed_images = 0
@@ -1672,23 +1884,9 @@ def convert(pdf_bytes: bytes, options: Options | None = None) -> Result:
         spans = [sp for b in d["blocks"] if not b["type"] for l in b["lines"] for sp in l["spans"]]
         drawings = D.drawings[pno]
         regions = []
-        try:
-            found = page.find_tables(**_FIND_TABLES_KW).tables
-        except Exception as e:  # pragma: no cover - defensive
-            found = []
-            res.warnings.append(f"page {pno + 1}: table detection failed ({e})")
-        ruled = _ruled_grids(drawings)
-        rules = _horizontal_rules(page, drawings)
-        page_words = D.words(pno)
-        vruled = _vertical_rule_tables(drawings, page_words, [b for b, _ in ruled])
-        claimed = [b for b, _ in ruled] + [b for b, _, _ in vruled]
-        detected = [t for t in found
-                    if not any(_center_in(t.bbox, bounds) or _center_in(bounds, t.bbox)
-                               for bounds in claimed)]
+        ruled, rules, vruled, detected, fallback, _ = D.page_tables[pno]
         # explicit ruled grids and vertical-rule tables use their drawn columns; other detected
         # tables use text geometry; horizontal-rule tables are found here when no detector did
-        taken = claimed + [t.bbox for t in detected]
-        fallback = _rule_bounded_tables(page, rules, page_words, taken)
         jobs = [(b, c, "ruled") for b, c in ruled] \
             + [(b, (cells, cols), "vruled") for b, cells, cols in vruled] \
             + [(t.bbox, t, "detected") for t in detected] \
@@ -1726,7 +1924,8 @@ def convert(pdf_bytes: bytes, options: Options | None = None) -> Result:
         bands = _column_bands(d["blocks"], page.rect.width, D.body_size, regions + fills)
         if bands:
             D.measure_columns(pno, bands, regions + fills)
-        page_blocks = _split_column_blocks(d["blocks"], bands)
+        page_blocks = list(_split_column_blocks(d["blocks"], bands))
+        page_blocks = _merge_inline_blocks(page_blocks, fills, regions)
         for b in _merge_wrapped_blocks(D, pno, page_blocks, fills, regions):
             bb = b["bbox"]
             if b["type"] == 1:
@@ -1760,13 +1959,22 @@ def convert(pdf_bytes: bytes, options: Options | None = None) -> Result:
             vrows = _visual_rows(lines, gap)
             if not callout and all(len(cells) >= 2 for _, cells in vrows):
                 for y, cells in vrows:
-                    items.append(dict(kind="cols", y=y, x=bb[0],
+                    row_spans = [sp for c in cells for sp in c]
+                    row_y1 = max(sp["bbox"][3] for sp in row_spans)
+                    row_x0 = min(sp["bbox"][0] for sp in row_spans)
+                    row_x1 = max(sp["bbox"][2] for sp in row_spans)
+                    row_line = {"bbox": (row_x0, y, row_x1, row_y1), "spans": row_spans}
+                    items.append(dict(kind="cols", y=y, x=row_x0, y1=row_y1,
+                                      end_full=D._is_full(pno, row_line),
+                                      end_space=_line_text(row_line) != _line_text(row_line).rstrip(),
                                       cells=[_esc_cell(spans_to_md([{"spans": c}])) for c in cells]))
                 continue
             # split the block into runs of lines that share the same heading level
+            prose_block = D._is_nonbold_prose_block(lines)
             groups = []
             for l in lines:
-                lv = D.heading_level(l)
+                lv = None if (prose_block and not all(_is_bold(s) for s in _nonblank_spans([l]))) \
+                    else D.heading_level(l)
                 if groups and groups[-1][0] == lv:
                     groups[-1][1].append(l)
                 else:
@@ -1777,6 +1985,7 @@ def convert(pdf_bytes: bytes, options: Options | None = None) -> Result:
                     items.append(dict(kind="heading", y=y, x=x,
                                        x1=max(l["bbox"][2] for l in gl),
                                        y1=max(l["bbox"][3] for l in gl),
+                                       end_full=D._is_full(pno, gl[-1]),
                                        level=lv,
                                        text=spans_to_md(gl, markup=False, separator=separator), callout=callout))
                 elif not callout and _looks_like_code(D, gl):
@@ -1857,11 +2066,48 @@ def _prev_content(out):
 
 
 def _postprocess(blocks, D: _Doc, opts: Options, res: Result):
-    out: list[dict] = []
+    # First coalesce consecutive column-split rows ("cols") into cols_table blocks, and demote
+    # single-row or equation-numbered rows (e.g. display equations or a single justified line)
+    # back to plain paragraphs before paragraph merging runs.
+    coalesced: list[dict] = []
     for b in blocks:
+        if b["kind"] == "cols":
+            prev = coalesced[-1] if coalesced else None
+            if prev and prev["kind"] == "cols_table" and prev["page"] == b["page"] \
+                    and len(prev["rows"][0]) == len(b["cells"]):
+                prev["rows"].append(b["cells"])
+                prev["y1"] = max(prev["y1"], b.get("y1", b["y"]))
+                prev["end_full"] = b.get("end_full", False)
+                prev["end_space"] = b.get("end_space", False)
+            else:
+                coalesced.append(dict(
+                    kind="cols_table", rows=[b["cells"]], page=b["page"],
+                    y=b["y"], y1=b.get("y1", b["y"]), x=b.get("x", 0.0),
+                    end_full=b.get("end_full", False), end_space=b.get("end_space", False),
+                    first_on_page=b.get("first_on_page", False),
+                ))
+            continue
+        coalesced.append(b)
+
+    norm_blocks: list[dict] = []
+    for b in coalesced:
+        if b["kind"] == "cols_table":
+            rows = b["rows"]
+            eq_rows = all(len(r) >= 2 and _EQ_TAG_RE.match(r[-1].strip("*")) for r in rows)
+            if len(rows) == 1 or eq_rows:
+                text = "\n".join(" ".join(c.replace(r"\|", "|") for c in r if c) for r in rows)
+                norm_blocks.append(dict(
+                    kind="para", page=b["page"], y=b["y"], y1=b["y1"], x=b["x"],
+                    text=text, end_full=b["end_full"], end_space=b["end_space"],
+                    first_on_page=b["first_on_page"],
+                ))
+                continue
+        norm_blocks.append(b)
+
+    out: list[dict] = []
+    for b in norm_blocks:
         j = _prev_content(out)
         prev = out[j] if j is not None else None
-        moved = out[j + 1:] if j is not None else []
         # table continued from the previous page
         if b["kind"] == "table" and prev and prev["kind"] == "table" and opts.merge_split_tables \
                 and b["first_on_page"] and prev.get("end_page", prev["page"]) == b["page"] - 1 \
@@ -1872,23 +2118,19 @@ def _postprocess(blocks, D: _Doc, opts: Options, res: Result):
             prev["rows"].extend(b["rows"][1:])
             prev["end_page"] = b["page"]
             continue
-        # consecutive two-column rows -> one table
-        if b["kind"] == "cols" and prev and prev["kind"] == "cols_table" and not moved \
-                and len(prev["rows"][0]) == len(b["cells"]):
-            prev["rows"].append(b["cells"])
-            continue
-        if b["kind"] == "cols":
-            out.append(dict(kind="cols_table", rows=[b["cells"]], page=b["page"], y=b["y"]))
-            continue
         # paragraph split by a page/column break, wrapped reference, split italic caption
         if b["kind"] == "para" and prev and prev["kind"] == "para" and "\n" not in prev["text"]:
             a, c = prev["text"], b["text"]
             merged = None
             same_page = prev["page"] == b["page"]
-            close = same_page and abs(prev["x"] - b["x"]) <= 3 \
-                and -2 <= b["y"] - prev["y1"] < D.body_size * 0.8
+            vgap = b["y"] - prev["y1"]
+            vclose = (-2 <= vgap < D.body_size * 0.8) or (
+                b["y"] > prev["y"] + 0.4 * D.body_size and -0.5 * D.body_size <= vgap < D.body_size * 0.8)
+            close = same_page and abs(prev["x"] - b["x"]) <= 3 and vclose
             page_break = b["first_on_page"] and prev.get("end_page", prev["page"]) == b["page"] - 1
-            if (close or page_break) and re.search(r"[A-Za-z0-9,;:\-–(]$", a) and re.match(r"[a-z(]", c):
+            if (close or page_break) and (
+                    re.search(r"[A-Za-z0-9,;:\-–(]$", a) or (prev.get("end_full") and a.endswith("."))) \
+                    and re.match(r"[a-z(]", c):
                 if _hyphen_candidate(a, c) and D.hyphen_break(prev.get("end_page", prev["page"]) - 1, a, c, res.warnings):
                     merged = a[:-1] + c
                 else:
@@ -1896,7 +2138,8 @@ def _postprocess(blocks, D: _Doc, opts: Options, res: Result):
             elif re.search(r"(?<!\*)\*$", a) and re.match(r"\*(?!\*)", c) and not re.search(r"[.!?:]\*$", a) \
                     and prev["page"] == b["page"]:
                 merged = a[:-1] + " " + c[1:]
-            elif (close or page_break) and prev.get("end_full") and _CJK_START.match(c) and not _ITEM_RE.match(c) \
+            elif (close or page_break) and prev.get("end_full") and _CJK_START.match(c) \
+                    and (not _ITEM_RE.match(c) or (_KO_ITEM_RE.match(c) and not _KO_ITEM_RE.match(a))) \
                     and re.search(f"[{_CJK},·、)\\]」』]$", a):
                 # CJK text continued in the next block or on the next page
                 if D.wrap_kept or prev.get("end_space") or not _CJK_END.search(a):
@@ -1906,8 +2149,18 @@ def _postprocess(blocks, D: _Doc, opts: Options, res: Result):
                 merged = a + sep + c
             elif prev["page"] == b["page"] and re.match(r"(\[\d+\]|\d+\.)\s", a) \
                     and not re.match(r"\[\d|\d+\.\s|[-#>|]", c) \
-                    and 4 < b["x"] - prev["x"] < 40 and b["y"] - prev.get("y1", b["y"]) < D.body_size * 0.5:
-                merged = a + " " + c          # hanging-indent continuation (references, numbered items)
+                    and 4 < b["x"] - prev["x"] < 40 and -2 <= b["y"] - prev.get("y1", b["y"]) < D.body_size * 0.9:
+                # hanging-indent continuation (references, numbered items)
+                if _hyphen_candidate(a, c) and D.hyphen_break(prev["page"] - 1, a, c, res.warnings):
+                    merged = a[:-1] + c
+                elif prev.get("end_full") and _CJK_END.search(a) and _CJK_START.match(c):
+                    if D.wrap_kept or prev.get("end_space"):
+                        sep = "" if (D.wrap_kept and not prev.get("end_space")) else " "
+                    else:
+                        sep = D.cjk_break(prev["page"] - 1, a, c, res.warnings)
+                    merged = a + sep + c
+                else:
+                    merged = a + _wrap_sep(a, c, False) + c
             if merged is not None:
                 prev["text"] = merged
                 prev.update(y1=b.get("y1", prev.get("y1")), end_full=b.get("end_full"), end_page=b["page"],
@@ -1954,10 +2207,33 @@ def _render(blocks, D: _Doc, opts: Options, res: Result) -> str:
                 parts.append(f"**{text}**")
             else:
                 # consecutive headings of the same level on the cover form one title
-                while b.get("cover") and i + 1 < len(blocks) and blocks[i + 1]["kind"] == "heading" \
-                        and blocks[i + 1]["level"] == b["level"]:
-                    i += 1
-                    text += "<br>" + blocks[i]["text"]
+                if b.get("cover"):
+                    while i + 1 < len(blocks) and blocks[i + 1]["kind"] == "heading" \
+                            and blocks[i + 1]["level"] == b["level"]:
+                        i += 1
+                        text += "<br>" + blocks[i]["text"]
+                else:
+                    # wrapped multi-line heading / title on a non-cover page
+                    cur = b
+                    pw = D.doc[b["page"] - 1].rect.width
+                    while i + 1 < len(blocks):
+                        nxt = blocks[i + 1]
+                        if nxt["kind"] != "heading" or nxt["level"] != b["level"] \
+                                or nxt["page"] != b["page"] or nxt.get("callout") != b.get("callout") \
+                                or _NEW_SECTION_RE.match(nxt["text"]):
+                            break
+                        lh = max(cur["y1"] - cur["y"], D.body_size)
+                        if not (-2 <= nxt["y"] - cur["y1"] < 1.2 * lh):
+                            break
+                        mid_a = (cur["x"] + cur["x1"]) / 2
+                        mid_b = (nxt["x"] + nxt["x1"]) / 2
+                        both_centered = abs(mid_a - mid_b) <= 5 and abs(mid_a - pw / 2) <= 20
+                        same_left = abs(nxt["x"] - cur["x"]) <= 3 and cur.get("end_full")
+                        if not (both_centered or same_left):
+                            break
+                        i += 1
+                        text = f"{text} {nxt['text']}".strip()
+                        cur = nxt
                 line = "#" * b["level"] + " " + text
                 if b.get("callout"):
                     line = "> " + line
@@ -2021,20 +2297,30 @@ def verify(pdf_bytes: bytes, markdown: str, D: _Doc | None = None, omitted=()) -
         D = _Doc(pymupdf.open(stream=pdf_bytes, filetype="pdf"), Options())
     # Reconstruct only physically plausible wraps in the source. Margin text is inventoried
     # on its own so it cannot interrupt body text spanning a page break.
-    def append(stream, line, pno, t):
+    def append(stream, line, pno, bno, t):
         """Append a line to a text stream, joined to the stream's previous line the way the
         converter joins wrapped lines."""
         buf, state = stream
-        prev, prev_pno = state
+        prev, prev_pno, prev_bno = state
         if prev is not None:
+            previous_text = _line_text(prev)
             mid_prev = (prev["bbox"][0] + prev["bbox"][2]) / 2
             mid_line = (line["bbox"][0] + line["bbox"][2]) / 2
             centered = prev_pno == pno and abs(mid_prev - mid_line) <= 3 \
                 and abs(mid_prev - D.doc[pno].rect.width / 2) <= 15 \
                 and line["bbox"][0] > prev["bbox"][0] + 3 and line["bbox"][2] < prev["bbox"][2] - 3
-            aligned = abs(prev["bbox"][0] - line["bbox"][0]) <= 3 or centered
-            close = prev_pno == pno and -2 <= line["bbox"][1] - prev["bbox"][3] < D.body_size
-            previous_text = _line_text(prev)
+            same_block_first_indent = prev_pno == pno and prev_bno == bno \
+                and 3 < prev["bbox"][0] - line["bbox"][0] < 40
+            hanging = prev_pno == pno and 4 < line["bbox"][0] - prev["bbox"][0] < 40 \
+                and bool(re.match(r"^\s*(?:\[\d+\]|\d+\.)\s", previous_text)) \
+                and not _ITEM_RE.match(t)
+            aligned = abs(prev["bbox"][0] - line["bbox"][0]) <= 3 or centered \
+                or same_block_first_indent or hanging
+            vgap = line["bbox"][1] - prev["bbox"][3]
+            close = prev_pno == pno and (
+                (-2 <= vgap < D.body_size) or (
+                    line["bbox"][1] > prev["bbox"][1] + 0.3 * D.body_size
+                    and -0.5 * D.body_size <= vgap < D.body_size))
             continuation = aligned and (close or prev_pno == pno - 1) \
                 and not _REF_ITEM_RE.match(t) \
                 and not (_ITEM_RE.match(t) and not D._is_full(prev_pno, prev)) \
@@ -2044,34 +2330,33 @@ def verify(pdf_bytes: bytes, markdown: str, D: _Doc | None = None, omitted=()) -
             if continuation and _hyphen_candidate(previous_text, t) \
                     and D.hyphen_break(prev_pno, previous_text, t):
                 buf[-1] = buf[-1].rstrip()[:-1]
-            elif continuation and key in D.break_decisions and previous_text == previous_text.rstrip() \
-                    and _CJK_END.search(previous_text) and _CJK_START.match(t):
+            elif continuation and key in D.break_decisions and previous_text == previous_text.rstrip():
                 buf.append(D.break_decisions[key])
             elif continuation:
                 buf.append(D.wrap_separator(prev_pno, None)(prev, t))
             else:
                 buf.append(" ")
         buf.append(t)
-        state[:] = [line, pno]
+        state[:] = [line, pno, bno]
 
-    body = ([], [None, None])
-    margin = ([], [None, None])
+    body = ([], [None, None, None])
+    margin = ([], [None, None, None])
     for pno, (page, d) in enumerate(zip(D.doc, D.pages)):
-        for b in d["blocks"]:
+        for bno, b in enumerate(d["blocks"]):
             if b["type"]:
                 continue
             for l in b["lines"]:
                 t = _line_text(l)
                 if not t.strip() or D.is_running(page, l):
                     continue
-                prev, prev_pno = body[1]
+                prev, prev_pno, _ = body[1]
                 # Bottom-margin text (specimen labels, notes) is inventoried in its own stream
                 # so it cannot interrupt body text running over a page break, unless it directly
                 # continues the body line above it (dense pages run into this zone).
                 in_margin = l["bbox"][1] > page.rect.height * 0.92 and not (
                     prev is not None and prev_pno == pno and abs(prev["bbox"][0] - l["bbox"][0]) <= 3
                     and -2 <= l["bbox"][1] - prev["bbox"][3] < D.body_size and D._is_full(pno, prev))
-                append(margin if in_margin else body, l, pno, t)
+                append(margin if in_margin else body, l, pno, bno, t)
     text, margins = body[0], margin[0]
     # "*" is dropped on both sides: bold/italic markers may sit inside a word ("**ab**c").
     a = _tokens(("".join(text) + " " + "".join(margins)).replace("*", "").replace("\u00ad", ""))
