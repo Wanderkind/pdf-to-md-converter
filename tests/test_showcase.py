@@ -27,7 +27,10 @@ class Showcase(unittest.TestCase):
 
     def test_clean_conversion(self):
         self.assertTrue(self.res.stats["text_complete"], self.res.stats["missing"])
-        self.assertEqual(self.res.warnings, [])
+        self.assertEqual(len(self.res.warnings), 1)
+        self.assertIn("hidden words", self.res.warnings[0])
+        self.assertGreater(self.res.stats["hidden_words"], 0)
+        self.assertEqual(self.res.stats["hidden_pages"], 1)
         self.assertEqual(self.res.stats["line_breaks"], {"hyphen_removed_by_document_vocabulary": 1,
                                                          "hyphen_kept_by_document_vocabulary": 1})
 
@@ -80,6 +83,26 @@ class Showcase(unittest.TestCase):
         self.assertIn("① 상자 번호를 확인한다\n\n② 목록에 표시한다\n\n③ 창고로 옮긴다", md)
         self.assertIn("가. 큰 상자는 아래 칸에 둔다\n\n나. 작은 상자는 위 칸에 둔다", md)
         self.assertNotIn("```\n①", md)
+
+    def test_hidden_text_vertical_table_and_mixed_heading(self):
+        md = self.md
+        self.assertIn("\n## 6. Overlaid text and vertical-rule tables\n", md)
+        self.assertIn("Replacement text drawn on top of an opaque white box is kept", md)
+        self.assertNotIn("DRAFT: obsolete placeholder", md)
+        self.assertIn("| **Code** | **Qty** | **Item** | **Location** |\n|---|---|---|---|\n"
+                      "| BX 401 | 2 | Cedar crate | North aisle |\n"
+                      "| BX 402 | 5 | Map tube | East rack |\n"
+                      "| BX 403 | 1 | Ledger binder | South vault |", md)
+
+    def test_remove_images_mode(self):
+        res = convert(self.pdf, Options(remove_images=True))
+        self.assertNotIn("![", res.markdown)
+        self.assertNotIn("data:image", res.markdown)
+        self.assertEqual(res.assets, {})
+        self.assertEqual(res.stats["images"], 0)
+        self.assertEqual(res.stats["removed_images"], 1)
+        self.assertIn("Figure 1. Boxes checked per week during the move.", res.markdown)
+        self.assertTrue(res.stats["text_complete"], res.stats["missing"])
 
 
 if __name__ == "__main__":
