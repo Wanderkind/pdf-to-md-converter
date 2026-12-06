@@ -1257,9 +1257,33 @@ def _ruled_grids(drawings):
                 return
             grids.append(((left, top, right, bottom), rows))
 
+    def open_edges(left, right, stops):
+        """A first or last row closed only by the vertical rules (no top or bottom border):
+        when every column rule runs past the outermost horizontal rule to the same point, that
+        point is the table's edge."""
+        cols = [segs for x, segs in vertical if left - 1.5 <= x <= right + 1.5]
+        if len(cols) < 3 or not any(abs(x - left) <= 1.5 for x, _ in vertical) \
+                or not any(abs(x - right) <= 1.5 for x, _ in vertical):
+            return stops
+        tops, bottoms = [], []
+        for segs in cols:
+            span = [(s, e) for s, e in segs if s <= stops[0] + 1.5 and e >= stops[-1] - 1.5]
+            if not span:
+                return stops
+            tops.append(min(s for s, _ in span))
+            bottoms.append(max(e for _, e in span))
+        out = list(stops)
+        if max(tops) - min(tops) <= 1.5 and stops[0] - max(tops) >= 6:
+            out.insert(0, sum(tops) / len(tops))
+        if max(bottoms) - min(bottoms) <= 1.5 and min(bottoms) - stops[-1] >= 6:
+            out.append(sum(bottoms) / len(bottoms))
+        return out
+
     for left, right, ys in h_groups:
         rows = []
         stops = _merge_ys(ys, tol=1.2)
+        if len(stops) >= 2:
+            stops = open_edges(left, right, stops)
         for top, bottom in zip(stops, stops[1:]):
             columns = sorted(x for x, segments in vertical if left - 1.5 <= x <= right + 1.5
                              and any(start <= top + 1.5 and end >= bottom - 1.5 for start, end in segments))
