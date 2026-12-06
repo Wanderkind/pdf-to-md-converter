@@ -48,6 +48,9 @@ def main(argv=None) -> int:
         imgs = f"{s['removed_images']}(removed)" if s.get("removed_images") else str(s["images"])
         print(f"{pdf} -> {out}  pages={s['pages']} tables={s['tables']} images={imgs} "
               f"words pdf={s['pdf_words']} md={s['md_words']} text {check}")
+        if s.get("hidden_words"):
+            print(f"  hidden text skipped: {s['hidden_words']} words covered by opaque shapes "
+                  f"on {s['hidden_pages']} pages", file=sys.stderr)
         for w in res.warnings:
             print("  warning:", w, file=sys.stderr)
         if not s["text_complete"]:
