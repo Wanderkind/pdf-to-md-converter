@@ -352,6 +352,23 @@ class OpenSidedTablesAndNoticeLayouts(unittest.TestCase):
         self.assertIn("prepared a complete summary of the selected projects.", res.markdown)
         self.assertTrue(res.stats["text_complete"], res.stats["missing"])
 
+    def test_hanging_indent_references_are_not_merged_as_centred(self):
+        # On a 612pt page, a hanging-indented continuation line (x≈73..538) and the next
+        # reference (x≈59..552) both have midpoints near 306pt; they must stay separate.
+        doc = pymupdf.open()
+        p = doc.new_page(width=612, height=792)
+        p.insert_text((59, 100), "[1] Park, H. (2024). Archive indexing methods for regional catalogues.", fontsize=10)
+        cont = "Proceedings of the Storage Workshop, pages 10-18. https://example.org/rec/2024-01/"
+        stretch = (538 - 73) / pymupdf.get_text_length(cont, fontname="helv", fontsize=10)
+        p.insert_text((73, 114), cont, fontsize=10, morph=(pymupdf.Point(73, 114), pymupdf.Matrix(stretch, 1)))
+        ref2 = "[2] Novak, M. (2025). Comparative study of shelf numbering systems across districts."
+        stretch2 = (552 - 59) / pymupdf.get_text_length(ref2, fontname="helv", fontsize=10)
+        p.insert_text((59, 128), ref2, fontsize=10, morph=(pymupdf.Point(59, 128), pymupdf.Matrix(stretch2, 1)))
+        res = convert(doc.tobytes())
+        self.assertNotIn("2024-01/[2]", res.markdown)
+        self.assertIn("https://example.org/rec/2024-01/\n\n[2] Novak", res.markdown)
+        self.assertTrue(res.stats["text_complete"], res.stats["missing"])
+
 
 if __name__ == "__main__":
     unittest.main()

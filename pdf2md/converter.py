@@ -56,9 +56,11 @@ _CJK_START = re.compile(f"^[{_CJK}]")
 _ITEM_RE = re.compile(
     "^\\s*(?:[①-⓿❶-➓㈀-㉟]"       # circled / parenthesised numbers & letters
     "|\\(?\\d{1,2}[.)]\\s"                                     # 1.  1)  (1)
+    "|\\[\\d+\\]\\s"                                           # [1]  [2]  reference markers
     "|\\(?[가나다라마바사아자차카타파하][.)]\\s"  # 가. 나. … 하.
     f"|[{BULLETS}※]"                                      # bullets, reference mark
     "|[-–]\\s)")
+_REF_ITEM_RE = re.compile(r"^\s*\[\d+\]\s")
 _NUM_ITEM_RE = re.compile(r"^(?:\d{1,2}\. |- )")             # Markdown list items
 
 # Pictograph fonts store symbols under single-byte codes; map the common ones to Unicode.
@@ -1518,12 +1520,14 @@ def _para_md(lines, separator=None) -> str:
 
 
 def _split_items(D: "_Doc", pno: int, lines):
-    """Split a block's lines where a line starts with an item marker (①, 1., 가., •, …) and the
-    previous line ended early. After a full-width line the marker is just a wrapped word."""
+    """Split a block's lines where a line starts with an item marker (①, 1., [1], 가., •, …) and the
+    previous line ended early, or the marker starts a bracketed reference / outdents back left."""
     groups = [[lines[0]]]
     for prev, line in zip(lines, lines[1:]):
-        if _ITEM_RE.match(_line_text(line)) and (
-                _ITEM_RE.match(_line_text(groups[-1][0])) or not D._is_full(pno, prev)):
+        t = _line_text(line)
+        if _ITEM_RE.match(t) and (
+                _ITEM_RE.match(_line_text(groups[-1][0])) or not D._is_full(pno, prev)
+                or _REF_ITEM_RE.match(t) or line["bbox"][0] < prev["bbox"][0] - 3):
             groups.append([line])
         else:
             groups[-1].append(line)
@@ -1559,7 +1563,8 @@ def _merge_wrapped_blocks(D: "_Doc", pno: int, blocks, fills, regions):
             ends_sentence = re.search(r"[.!?。！？][\"'”’)\]]*\s*$", _line_text(pl))
             mid_pl = (pl["bbox"][0] + pl["bbox"][2]) / 2
             mid_nl = (nl["bbox"][0] + nl["bbox"][2]) / 2
-            centered = abs(mid_pl - mid_nl) <= 3 and abs(mid_pl - D.doc[pno].rect.width / 2) <= 15
+            centered = abs(mid_pl - mid_nl) <= 3 and abs(mid_pl - D.doc[pno].rect.width / 2) <= 15 \
+                and nl["bbox"][0] > pl["bbox"][0] + 3 and nl["bbox"][2] < pl["bbox"][2] - 3
             aligned = abs(nl["bbox"][0] - left) <= 3 or centered
             if D._is_full(pno, pl) and not ends_sentence and not _ITEM_RE.match(_line_text(nl)) \
                     and similar_size \
@@ -2025,11 +2030,13 @@ def verify(pdf_bytes: bytes, markdown: str, D: _Doc | None = None, omitted=()) -
             mid_prev = (prev["bbox"][0] + prev["bbox"][2]) / 2
             mid_line = (line["bbox"][0] + line["bbox"][2]) / 2
             centered = prev_pno == pno and abs(mid_prev - mid_line) <= 3 \
-                and abs(mid_prev - D.doc[pno].rect.width / 2) <= 15
+                and abs(mid_prev - D.doc[pno].rect.width / 2) <= 15 \
+                and line["bbox"][0] > prev["bbox"][0] + 3 and line["bbox"][2] < prev["bbox"][2] - 3
             aligned = abs(prev["bbox"][0] - line["bbox"][0]) <= 3 or centered
             close = prev_pno == pno and -2 <= line["bbox"][1] - prev["bbox"][3] < D.body_size
             previous_text = _line_text(prev)
             continuation = aligned and (close or prev_pno == pno - 1) \
+                and not _REF_ITEM_RE.match(t) \
                 and not (_ITEM_RE.match(t) and not D._is_full(prev_pno, prev)) \
                 and not re.search(r"[.!?。！？]\s*$", previous_text) \
                 and (close or _CJK_START.match(t.lstrip()) or t.lstrip()[:1].islower())
