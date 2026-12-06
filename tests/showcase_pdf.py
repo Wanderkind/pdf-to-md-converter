@@ -1,0 +1,277 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Build the web app's sample PDF: one document that exercises every layout the converter handles.
+
+    python tests/showcase_pdf.py        # writes web/sample.pdf
+
+All text is invented. Latin text uses the fonts built into PyMuPDF. Korean text embeds a subset
+of Noto Sans KR (SIL Open Font License) when that font is installed, and otherwise falls back to
+PyMuPDF's built-in Korean font, which extracts to the same text. tests/test_showcase.py checks
+that every feature converts as described.
+"""
+import os
+
+import pymupdf
+
+W, H = 595, 842
+LEFT, RIGHT = 60, 535
+GUTTER = 312                         # left edge of the right-hand column on the columns page
+INK = (0.12, 0.16, 0.22)
+ACCENT = (0.10, 0.30, 0.45)
+CODE = (0.20, 0.25, 0.45)
+SHADE = (0.93, 0.95, 0.97)
+CALLOUT = (0.96, 0.94, 0.88)
+RULE = (0.55, 0.60, 0.66)
+BODY = 10
+
+# Korean font: Noto Sans KR if available (set PDF2MD_KR_FONT to point at it), else built-in.
+_KR_CANDIDATES = [os.environ.get("PDF2MD_KR_FONT", ""), "C:/Windows/Fonts/NotoSansKR-Regular.ttf",
+                  "/usr/share/fonts/truetype/noto/NotoSansKR-Regular.ttf",
+                  os.path.expanduser("~/Library/Fonts/NotoSansKR-Regular.ttf")]
+KR_FILE = next((f for f in _KR_CANDIDATES if f and os.path.isfile(f)), None)
+KR = "kr" if KR_FILE else "korea"
+
+
+def _font(page, font):
+    if font == "kr":
+        page.insert_font(fontname="kr", fontfile=KR_FILE)
+    return font
+
+
+def drawn_width(text, font, size):
+    """Width of text as drawn (built-in CJK font metrics differ from Font.text_length)."""
+    doc = pymupdf.open()
+    page = doc.new_page(width=3000, height=200)
+    page.insert_text((10, 100), text, fontname=_font(page, font), fontsize=size)
+    return max(w[2] for w in page.get_text("words")) - 10
+
+
+def text(page, x, y, s, font="helv", size=BODY, color=INK, end=None):
+    """One line of text; with ``end`` it is stretched to end exactly there (a full-width line)."""
+    morph = None
+    if end is not None:
+        stretch = (end - x) / drawn_width(s, font, size)
+        assert 0.8 <= stretch <= 1.35, (stretch, s)
+        morph = (pymupdf.Point(x, y), pymupdf.Matrix(stretch, 1))
+    page.insert_text((x, y), s, fontname=_font(page, font), fontsize=size, color=color, morph=morph)
+
+
+def runs(page, x, y, parts, size=BODY):
+    """A line made of differently styled fragments: [(text, font), ...]."""
+    for s, font in parts:
+        page.insert_text((x, y), s, fontname=font, fontsize=size, color=INK)
+        x += pymupdf.get_text_length(s, fontname=font, fontsize=size)
+
+
+def para(page, y, s, x=LEFT, right=RIGHT, font="helv", size=BODY, leading=15):
+    """A ragged-right paragraph. Like many word processors, wrapped lines keep their trailing
+    space at the word boundary. Returns the y of the next line."""
+    words, line = s.split(), ""
+    for word in words:
+        trial = f"{line} {word}".strip()
+        if line and pymupdf.get_text_length(trial, fontname=font, fontsize=size) > right - x:
+            text(page, x, y, line + " ", font, size)
+            y += leading
+            line = word
+        else:
+            line = trial
+    text(page, x, y, line, font, size)
+    return y + leading
+
+
+def h2(page, y, s, font="hebo"):
+    text(page, LEFT, y, s, font, 17.5, ACCENT)
+
+
+def h3(page, y, s, font="hebo"):
+    text(page, LEFT, y, s, font, 12.5, ACCENT)
+
+
+def chrome(page, n):
+    """Running header and page number: removed from the Markdown."""
+    text(page, 360, 32, "PDF TO MARKDOWN | LAYOUT SHOWCASE", "hebo", 7.5, RULE)
+    text(page, RIGHT - 30, 815, f"Page {n}", size=8, color=RULE)
+
+
+def ruled_table(page, x, y, widths, rows, height=24, stripes=False):
+    """Ruled grid with a shaded header and, optionally, shaded alternate rows. A cell may hold
+    several lines: a list of strings."""
+    right = x + sum(widths)
+    heights = [height if all(isinstance(c, str) for c in row) else height + 13 for row in rows]
+    page.draw_rect(pymupdf.Rect(x, y, right, y + heights[0]), color=None, fill=ACCENT)
+    if stripes:
+        top = y
+        for r, h in enumerate(heights):
+            if r and r % 2 == 0:
+                page.draw_rect(pymupdf.Rect(x, top, right, top + h), color=None, fill=SHADE)
+            top += h
+    xx = x
+    for w in [*widths, 0]:
+        page.draw_line((xx, y), (xx, y + sum(heights)), color=RULE, width=0.6)
+        xx += w
+    yy = y
+    for r, (h, row) in enumerate(zip(heights, rows)):
+        page.draw_line((x, yy), (right, yy), color=RULE, width=0.6)
+        xx = x
+        for w, cell in zip(widths, row):
+            lines = [cell] if isinstance(cell, str) else cell
+            for i, s in enumerate(lines):
+                text(page, xx + 7, yy + 16 + i * 13, s, "hebo" if r == 0 else "helv", 9,
+                     (1, 1, 1) if r == 0 else INK)
+            xx += w
+        yy += h
+    page.draw_line((x, yy), (right, yy), color=RULE, width=0.6)
+    return yy
+
+
+def chart_png():
+    """A small bar chart rendered to PNG with PyMuPDF itself (no image library needed)."""
+    doc = pymupdf.open()
+    p = doc.new_page(width=300, height=150)
+    p.draw_rect(p.rect, color=None, fill=(0.97, 0.98, 0.99))
+    p.draw_line((30, 125), (285, 125), color=RULE, width=1.2)
+    for i, v in enumerate((60, 95, 75, 110, 88)):
+        p.draw_rect(pymupdf.Rect(45 + i * 48, 125 - v, 75 + i * 48, 125), color=None, fill=ACCENT)
+    return p.get_pixmap(dpi=144).tobytes("png")
+
+
+TASKS = ["Boxes moved to the east wing", "Fragile items wrapped", "Maps scanned and filed",
+         "Duplicates marked", "Ledgers counted", "Photographs sleeved", "Damaged spines noted",
+         "Index cards sorted", "Shelf labels reprinted", "Loose pages boxed", "Catalogue updated",
+         "Folders relabelled", "Dust covers replaced", "Oversize items flagged", "Copies compared",
+         "Inventory signed off", "Missing items listed", "Return slips filed", "Keys handed over",
+         "Final check done", "Room locked"]
+STATES = ["Done", "In progress", "Waiting"]
+SHELVES = [("Shelf A", ["Labels checked against the ", "inventory register"], "Done")] + [
+    (f"Shelf {chr(66 + i)}", task, STATES[i % 3]) for i, task in enumerate(TASKS)]
+
+
+def build() -> bytes:
+    doc = pymupdf.open()
+
+    # ---- page 1: cover (centred block, one title, drop shadow) -----------------------
+    p = doc.new_page(width=W, height=H)
+    text(p, LEFT, 250, "SAMPLE DOCUMENT", "hebo", 12, ACCENT)
+    for dy, color in ((1.2, (0.78, 0.80, 0.84)), (0, INK)):      # grey shadow, then the title
+        text(p, LEFT + dy, 290 + dy, "PDF to Markdown", "hebo", 30, color)
+        text(p, LEFT + dy, 328 + dy, "Layout Showcase", "hebo", 30, color)
+    text(p, LEFT, 362, "One document with every layout the converter rebuilds", "heit", 13, INK)
+    text(p, LEFT, 392, "Edition 2  -  December 2026", size=BODY, color=RULE)
+
+    # ---- page 2: text ------------------------------------------------------------------
+    p = doc.new_page(width=W, height=H)
+    chrome(p, 2)
+    h2(p, 80, "1. Text")
+    h3(p, 110, "1.1 Paragraphs and emphasis")
+    y = para(p, 132, "Every word of the body text is kept. Font sizes become heading levels, the "
+                     "running header and the page numbers are removed, and a paragraph is joined "
+                     "back together when a page break or a column interrupts it.")
+    runs(p, LEFT, y, [("Inline styles survive: ", "helv"), ("bold", "hebo"), (", ", "helv"),
+                      ("italic", "heit"), (" and ", "helv"), ("both together", "hebi"), (".", "helv")])
+    y = para(p, y + 15, "Printed Markdown characters stay literal: *stars*, [brackets](parentheses), "
+                        "<angle tags> and a `backtick` are escaped.")
+    h3(p, y + 14, "1.2 Lists")
+    p.insert_htmlbox(pymupdf.Rect(LEFT, y + 22, RIGHT, y + 80),
+                     "<ul style='font-family:sans-serif;font-size:10px'>"
+                     "<li>Bullets become a Markdown list.</li>"
+                     "<li>Each item stays on its own line.</li>"
+                     "<li>Wrapped items are joined back together.</li></ul>")
+    y += 92
+    for i, s in enumerate(("1. Numbered steps keep their numbers.", "2. Short lines stay separate.",
+                           "3. The list ends where the next paragraph starts.")):
+        text(p, LEFT, y + i * 15, s)
+    h3(p, y + 62, "1.3 Call-out box")
+    box = pymupdf.Rect(LEFT, y + 74, RIGHT, y + 128)
+    p.draw_rect(box, color=None, fill=CALLOUT)
+    text(p, LEFT + 10, y + 92, "Key point", "hebo", 10.5)
+    text(p, LEFT + 10, y + 110, "A shaded box becomes a block quote with its title on the first line.")
+    y += 160
+    h3(p, y, "1.4 Hyphens at line ends")
+    text(p, LEFT, y + 22, "The storage plan for the old building was revised twice before the committee finally approved the recon-",
+         end=RIGHT)
+    text(p, LEFT, y + 37, "struction of the east wing.")
+    text(p, LEFT, y + 60, "The archive keeps all of its shelf labels in a single, well-known format so that each well-",
+         end=RIGHT)
+    text(p, LEFT, y + 75, "known label can always be found again.")
+    y = para(p, y + 98, "Whether such a hyphen belongs to the word is decided from the document "
+                        "itself: the reconstruction plan is printed whole on this page, and well-known "
+                        "with its hyphen. A soft hyphen in the text layer is always removed.")
+    h3(p, y + 14, "1.5 Paragraphs across pages")
+    text(p, LEFT, y + 36, "This paragraph runs past the bottom of the page, and the converter then quietly joins the",
+         end=RIGHT)
+
+    # ---- page 3: continuation, ruled table starting --------------------------------------
+    p = doc.new_page(width=W, height=H)
+    chrome(p, 3)
+    text(p, LEFT, 70, "two halves back into one paragraph.")
+    h2(p, 112, "2. Tables")
+    h3(p, 140, "2.1 Ruled table continued on the next page")
+    y = para(p, 162, "Cells are rebuilt one by one. A wrapped cell keeps its words, and a table "
+                     "that continues on the next page becomes one table with one header row.")
+    header = ("Item", "Description", "Status")
+    ruled_table(p, LEFT, y + 8, (90, 250, 135), [header] + SHELVES[:21])
+
+    # ---- page 4: continued table, shaded table, two-column list, code ------------------
+    p = doc.new_page(width=W, height=H)
+    chrome(p, 4)
+    yy = ruled_table(p, LEFT, 60, (90, 250, 135), [header] + SHELVES[21:])
+    h3(p, yy + 40, "2.2 Striped rows and wrapped cells")
+    y = ruled_table(p, LEFT, yy + 56, (90, 250, 135), [
+        ("Field", "Meaning", "Example"),
+        ("Code", "Short identifier of a box", "BX-104"),
+        ("Place", ["Room and shelf, ", "written as one string"], ["East wing, ", "shelf 3"]),
+        ("Weight", "Kilograms, rounded to one decimal", "12.5"),
+    ], stripes=True)
+    y += 44
+    h2(p, y, "3. Lists in columns and code")
+    h3(p, y + 30, "3.1 Two-column list")
+    for i, (a, b) in enumerate((("1. Overview", "4. Storage rules"), ("2. Inventory", "5. Transport"),
+                                ("3. Labels", "6. Appendix"))):
+        text(p, LEFT, y + 54 + i * 16, a)
+        text(p, 300, y + 54 + i * 16, b)
+    h3(p, y + 120, "3.2 Code and schema blocks")
+    for i, s in enumerate(("Box {", "  code", "  place", "  items[]", "}")):
+        text(p, LEFT + 6, y + 142 + i * 12, s, "cour", 9, CODE)
+
+    # ---- page 5: figure, two columns ----------------------------------------------------
+    p = doc.new_page(width=W, height=H)
+    chrome(p, 5)
+    h2(p, 80, "4. Figures and columns")
+    p.insert_image(pymupdf.Rect(LEFT, 100, LEFT + 300, 250), stream=chart_png())
+    text(p, LEFT, 266, "Figure 1. Boxes checked per week during the move.", "heit", 9)
+    para(p, 292, "Images are extracted or embedded, and the caption becomes the image description.")
+    h3(p, 340, "Left column")
+    text(p, GUTTER, 340, "Right column", "hebo", 12.5, ACCENT)
+    para(p, 362, "LEFT-START. Text in two columns is read column by column, the whole left "
+                 "column first.", right=GUTTER - 24)
+    para(p, 362, "RIGHT-START. The right column follows once the left one is finished.",
+         x=GUTTER)
+    text(p, LEFT, 440, "FULL-WIDTH. A line spanning both columns comes after both of them.")
+
+    # ---- page 6: Korean ---------------------------------------------------------------------
+    p = doc.new_page(width=W, height=H)
+    chrome(p, 6)
+    h2(p, 80, "5. 한국어 문서", KR)
+    h3(p, 110, "5.1 줄 끝에서 나뉜 낱말", KR)
+    # every line drawn on its own, as some word processors export it
+    text(p, LEFT, 134, "보관 담당자는 지난주에 도착한 상자를 모두 열어 안에 든 물건을 목록과 하나씩 차례로 맞추어 ", KR, end=RIGHT)
+    text(p, LEFT, 151, "보았고 빠진 물건이 없는지 처음부터 끝까지 다시 확인한 다음 남은 상자를 모두 지하 창고로 옮", KR, end=RIGHT)
+    text(p, LEFT, 168, "겼습니다. 단어 사이에서 나뉜 줄은 띄어 쓰고, 낱말 중간에서 나뉜 줄은 붙입니다.", KR)
+    text(p, LEFT, 196, "새로 만든 목록 파일의 이름은 지난주 회의에서 여러 담당자들이 모두 함께 정한 대로 창고관리", KR, end=RIGHT)
+    text(p, LEFT, 213, "PDF로 정했습니다.", KR)
+    h3(p, 248, "5.2 번호 항목", KR)
+    # circled numbers from the built-in font: in the Noto subset they share glyphs with ➀➁➂
+    for i, (mark, s) in enumerate((("①", " 상자 번호를 확인한다"), ("②", " 목록에 표시한다"), ("③", " 창고로 옮긴다"))):
+        text(p, LEFT, 270 + i * 15, mark, "korea")
+        text(p, LEFT + 10, 270 + i * 15, s, KR)
+    for i, s in enumerate(("가. 큰 상자는 아래 칸에 둔다", "나. 작은 상자는 위 칸에 둔다")):
+        text(p, LEFT, 330 + i * 16, s, KR)
+    text(p, LEFT, 380, "글꼴이 굵지 않아도 크게 쓰인 짧은 줄은 제목으로 인식합니다.", KR)
+    doc.subset_fonts()
+    return doc.tobytes(garbage=3, deflate=True)
+
+
+if __name__ == "__main__":
+    out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "web", "sample.pdf")
+    with open(out, "wb") as f:
+        f.write(build())
+    print("wrote", os.path.normpath(out))

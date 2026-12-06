@@ -872,6 +872,9 @@ def _looks_like_code(D: _Doc, lines) -> bool:
     texts = [_line_text(l).strip() for l in lines if _line_text(l).strip()]
     if len(texts) < 3 or any(_BULLET_RE.match(t) for t in texts):
         return False
+    # enumerated items (①, 가., 1.) and CJK prose in a non-body font are text, not code
+    if any(_ITEM_RE.match(t) for t in texts) or any(re.search(f"[{_CJK}]", t) for t in texts):
+        return False
     if sum(len(t) for t in texts) / len(texts) > 40:
         return False
     if any(t.endswith(".") for t in texts):
@@ -1047,7 +1050,8 @@ def convert(pdf_bytes: bytes, options: Options | None = None) -> Result:
         fills = []
         for dr in drawings:
             r = dr["rect"]
-            if dr.get("fill") is not None and r.width > 200 and r.height > 25 \
+            # shaded boxes become call-outs; a white fill (e.g. a table row background) is invisible
+            if dr.get("fill") is not None and min(dr["fill"]) < 0.985 and r.width > 200 and r.height > 25 \
                     and r.width * r.height < 0.6 * page.rect.width * page.rect.height \
                     and not any(_inside(tuple(r), g) for g in regions):
                 fills.append(tuple(r))

@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The web app's sample PDF must keep demonstrating every feature it describes."""
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.dirname(__file__))
+
+from pdf2md import Options, convert  # noqa: E402
+from showcase_pdf import build  # noqa: E402
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+
+
+class Showcase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.pdf = build()
+        cls.res = convert(cls.pdf, Options(asset_dir="sample_assets"))
+        cls.md = cls.res.markdown
+
+    def test_committed_sample_is_current(self):
+        with open(os.path.join(ROOT, "web", "sample.pdf"), "rb") as f:
+            committed = convert(f.read(), Options(asset_dir="sample_assets")).markdown
+        self.assertEqual(committed, self.md, "web/sample.pdf is stale: run python tests/showcase_pdf.py")
+
+    def test_clean_conversion(self):
+        self.assertTrue(self.res.stats["text_complete"], self.res.stats["missing"])
+        self.assertEqual(self.res.warnings, [])
+        self.assertEqual(self.res.stats["line_breaks"], {"hyphen_removed_by_document_vocabulary": 1,
+                                                         "hyphen_kept_by_document_vocabulary": 1})
+
+    def test_cover_title_and_running_text(self):
+        self.assertTrue(self.md.startswith('<!-- Page 1 -->\n\n<div align="center">'))
+        self.assertIn("\n# PDF to Markdown Layout Showcase\n", self.md)
+        self.assertEqual(self.md.count("Layout Showcase"), 1)             # drop shadow dropped
+        self.assertNotIn("LAYOUT SHOWCASE", self.md)                       # running header
+        self.assertNotRegex(self.md, r"(?m)^Page \d+$")                     # page numbers
+
+    def test_text_features(self):
+        md = self.md
+        self.assertIn("\n## 1. Text\n", md)
+        self.assertIn("\n### 1.1 Paragraphs and emphasis\n", md)
+        self.assertIn("**bold**, *italic* and ***both together***", md)
+        self.assertIn(r"\*stars\*, \[brackets](parentheses), \<angle tags> and a \`backtick\`", md)
+        self.assertIn("- Bullets become a Markdown list.\n- Each item stays on its own line.", md)
+        self.assertIn("1. Numbered steps keep their numbers.\n2. Short lines stay separate.", md)
+        self.assertIn("> **Key point**\n> A shaded box becomes a block quote", md)
+        self.assertIn("approved the reconstruction of the east wing.", md)
+        self.assertIn("so that each well-known label", md)
+        self.assertIn("quietly joins the two halves back into one paragraph.", md)
+
+    def test_tables_lists_and_code(self):
+        md = self.md
+        self.assertIn("| **Item** | **Description** | **Status** |", md)
+        self.assertEqual(md.count("| **Item** | **Description** | **Status** |"), 1)
+        self.assertIn("| Shelf A | Labels checked against the inventory register | Done |", md)
+        self.assertIn("| Shelf U | Final check done | In progress |\n| Shelf V | Room locked | Waiting |", md)
+        self.assertIn("| Place | Room and shelf, written as one string | East wing, shelf 3 |", md)
+        self.assertIn("| 1. Overview | 4. Storage rules |", md)
+        self.assertIn("```\nBox {\n  code\n  place\n  items[]\n}\n```", md)
+
+    def test_figure_and_columns(self):
+        self.assertIn("![Figure 1. Boxes checked per week during the move.](sample_assets/figure_1_p05.png)",
+                      self.md)
+        self.assertTrue(self.res.assets["sample_assets/figure_1_p05.png"].startswith(b"\x89PNG"))
+        order = [self.md.index(s) for s in ("LEFT-START", "RIGHT-START", "FULL-WIDTH")]
+        self.assertEqual(order, sorted(order))
+
+    def test_korean(self):
+        md = self.md
+        self.assertIn("\n## 5. 한국어 문서\n", md)
+        self.assertIn("\n### 5.1 줄 끝에서 나뉜 낱말\n", md)
+        self.assertIn("하나씩 차례로 맞추어 보았고", md)          # wrap at a word boundary: space kept
+        self.assertIn("지하 창고로 옮겼습니다.", md)               # wrap inside a word: joined
+        self.assertIn("창고관리PDF로 정했습니다.", md)              # Hangul-Latin identifier joined
+        self.assertIn("① 상자 번호를 확인한다\n\n② 목록에 표시한다\n\n③ 창고로 옮긴다", md)
+        self.assertIn("가. 큰 상자는 아래 칸에 둔다\n\n나. 작은 상자는 위 칸에 둔다", md)
+        self.assertNotIn("```\n①", md)
+
+
+if __name__ == "__main__":
+    unittest.main()
