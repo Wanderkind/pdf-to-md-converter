@@ -97,6 +97,16 @@ class Showcase(unittest.TestCase):
                       "| Standard | CR-02 | East | 24 |\n"
                       "|  | CR-03 | South | 18 |", md)
 
+    def test_slide_style_boxes(self):
+        md = self.md
+        self.assertIn("\n## 7. Slide-style boxes\n", md)
+        # word gaps without space characters become spaces; boxes are read one at a time;
+        # short lines inside a box keep their line breaks
+        expected = ("### 보관 규칙\n\n무거운 상자는 아래\n\n가벼운 상자는 위\n\n"
+                    "### 운반 순서\n\n입구에서 먼\n\n칸부터 채운다\n\n"
+                    "### 점검 주기\n\n매주 월요일\n\n표를 갱신한다\n")
+        self.assertIn(expected, md)
+
     def test_remove_images_mode(self):
         res = convert(self.pdf, Options(remove_images=True))
         self.assertNotIn("![", res.markdown)

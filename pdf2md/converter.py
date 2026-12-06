@@ -377,6 +377,63 @@ def _later_covers(drawings):
     return [(s, r) for s, r in rects if s > first_other]
 
 
+def _gap_spaced(chars, size, line):
+    """Insert a space where two characters of a horizontal line sit apart by a word gap.
+
+    Some writers (presentation exports especially) place every word as its own text run and
+    leave the space character out, so the text layer reads "twowords" where the page shows
+    "two words". A gap of more than 0.2 em between glyph boxes is a word space: letters inside
+    a word touch, and no ordinary document examined spaces its letters by more than 0.15 em."""
+    d = line.get("dir", (1, 0))
+    if len(chars) < 2 or abs(d[0] - 1) > 1e-3 or abs(d[1]) > 1e-3:
+        return chars
+    limit = max(1.0, 0.2 * (size or 10))
+    out = [chars[0]]
+    for prev, c in zip(chars, chars[1:]):
+        gap = c["bbox"][0] - prev["bbox"][2]
+        if gap > limit and not prev["c"].isspace() and not c["c"].isspace():
+            x0, y0, _, y1 = prev["bbox"]
+            out.append({"c": " ", "origin": (prev["bbox"][2], prev["origin"][1]),
+                        "bbox": (prev["bbox"][2], y0, c["bbox"][0], y1), "restored": True})
+        out.append(c)
+    return out
+
+
+def _spaced_dict(raw):
+    """Turn a rawdict into the dict PyMuPDF would return, with missing word spaces restored.
+
+    Returns (page_dict, words_or_none, []); words are built only when a space was restored, so
+    that table code splits the same words the text shows (otherwise PyMuPDF's words are used)."""
+    words = []
+    restored = False
+    for bno, b in enumerate(raw["blocks"]):
+        if b["type"]:
+            continue
+        for lno, l in enumerate(b["lines"]):
+            line_chars, prev_sp = [], None
+            for sp in l["spans"]:
+                chars = _gap_spaced(sp.pop("chars", ()), sp.get("size", 10), l)
+                restored = restored or any(c.get("restored") for c in chars)
+                sp["text"] = "".join(c["c"] for c in chars)
+                if chars and _span_gap(prev_sp, sp):      # spans apart on the line split words too
+                    line_chars.append({"c": " "})
+                line_chars.extend(chars)
+                if chars:
+                    prev_sp = sp
+            wchars, wno = [], 0
+            for c in line_chars + [{"c": " "}]:
+                if c["c"].isspace():
+                    if wchars:
+                        words.append((min(x["bbox"][0] for x in wchars), min(x["bbox"][1] for x in wchars),
+                                      max(x["bbox"][2] for x in wchars), max(x["bbox"][3] for x in wchars),
+                                      "".join(x["c"] for x in wchars), bno, lno, wno))
+                        wno += 1
+                        wchars = []
+                else:
+                    wchars.append(c)
+    return raw, (words if restored else None), []
+
+
 def _extract_visible_page(page, drawings):
     """Extract a page's text dict with the characters that opaque shapes painted later fully cover
     removed. Text in invisible rendering mode is kept: it is normally the searchable text layer
@@ -401,10 +458,9 @@ def _extract_visible_page(page, drawings):
                     ch = chr(u)
                     hidden[(ch, round(orig[0], 1), round(orig[1], 1))] += 1
                     found = found or bool(ch.strip())
-    if not found:
-        return page.get_text("dict", flags=pymupdf.TEXT_PRESERVE_IMAGES), None, []
-
     raw = page.get_text("rawdict", flags=pymupdf.TEXT_PRESERVE_IMAGES)
+    if not found:
+        return _spaced_dict(raw)
     hidden_lines = []
     words = []
     new_blocks = []
@@ -430,7 +486,7 @@ def _extract_visible_page(page, drawings):
                     x1 = max(c["bbox"][2] for c in run_chars)
                     y1 = max(c["bbox"][3] for c in run_chars)
                     nsp = {k: v for k, v in sp.items() if k != "chars"}
-                    nsp["text"] = "".join(c["c"] for c in run_chars)
+                    nsp["text"] = "".join(c["c"] for c in _gap_spaced(run_chars, size, l))
                     nsp["bbox"] = (x0, y0, x1, y1)
                     new_spans.append(nsp)
                     run_chars.clear()
@@ -557,8 +613,12 @@ class _Doc:
                                     for bounds in claimed)]
             taken = claimed + [t.bbox for t in detected]
             fallback = _rule_bounded_tables(page, rules, page_words, taken)
-            all_bboxes = taken + [b for b, _ in fallback]
-            self.page_tables.append((ruled, rules, vruled, detected, fallback, all_bboxes))
+            panels, all_boxes = _text_panels(page, drawings, page_words)
+            side_by_side = _side_by_side(panels, all_boxes)
+            all_bboxes = [b for b in taken + [fb for fb, _ in fallback]
+                          if not (side_by_side and _spans_panels(b, side_by_side, all_boxes))]
+            self.page_tables.append((ruled, rules, vruled, detected, fallback, all_bboxes,
+                                     panels, side_by_side, all_boxes))
 
     def words(self, pno: int):
         w = self.page_words[pno]
@@ -1645,15 +1705,48 @@ def _para_md(lines, separator=None) -> str:
     return text
 
 
-def _split_items(D: "_Doc", pno: int, lines):
+def _first_word_width(line) -> float:
+    """Approximate printed width of the first word of a line, from its first span's box."""
+    sp = next((s for s in line["spans"] if s["text"].strip()), None)
+    if sp is None:
+        return 0.0
+    text = sp["text"].lstrip()
+    word = re.match(r"\S+", text).group(0)
+    return (sp["bbox"][2] - sp["bbox"][0]) * min(1.0, len(word) / max(1, len(text)))
+
+
+def _hard_break(prev, line, box) -> bool:
+    """True when the line before ``line`` ended early on purpose: inside a drawn box, the first
+    word of the next line would still have fitted on it, so no wrapping put the break there."""
+    if _line_text(prev).rstrip().endswith(("-", chr(0xAD))):
+        return False
+    size = max((sp["size"] for sp in prev["spans"]), default=10)
+    pad = max(0.0, prev["bbox"][0] - box[0])
+    inner_right = box[2] - pad
+    return inner_right - prev["bbox"][2] >= _first_word_width(line) + 0.3 * size
+
+
+def _ends_full(D: "_Doc", pno: int, line, box=None) -> bool:
+    """Whether a line runs to the edge of its text area: the column, or inside a drawn box the
+    box's inner edge (a short line in a box ended on purpose even if it is the column's widest)."""
+    if box is None:
+        return D._is_full(pno, line)
+    size = max((sp["size"] for sp in line["spans"]), default=10)
+    inner_right = box[2] - max(0.0, line["bbox"][0] - box[0])
+    return line["bbox"][2] >= inner_right - 2 * size
+
+
+def _split_items(D: "_Doc", pno: int, lines, box=None):
     """Split a block's lines where a line starts with an item marker (①, 1., [1], 가., •, …) and the
-    previous line ended early, or the marker starts a bracketed reference / outdents back left."""
+    previous line ended early, or the marker starts a bracketed reference / outdents back left.
+    Inside a drawn box (``box``), lines are also split where the previous line ended early on
+    purpose (a deliberate line break in a slide or card)."""
     groups = [[lines[0]]]
     for prev, line in zip(lines, lines[1:]):
         t = _line_text(line)
         if _ITEM_RE.match(t) and (
                 _ITEM_RE.match(_line_text(groups[-1][0])) or not D._is_full(pno, prev)
-                or _REF_ITEM_RE.match(t) or line["bbox"][0] < prev["bbox"][0] - 3):
+                or _REF_ITEM_RE.match(t) or line["bbox"][0] < prev["bbox"][0] - 3)                 or box is not None and _hard_break(prev, line, box):
             groups.append([line])
         else:
             groups[-1].append(line)
@@ -1835,6 +1928,119 @@ def _split_column_blocks(blocks, bands):
 
 # --------------------------------------------------------------------------- conversion
 
+def _text_panels(page, drawings, words):
+    """Drawn boxes that frame text: shaded (not white) or outlined rectangles of card size that
+    contain at least one word. Returns ``(panels, all_boxes)`` where ``all_boxes`` also keeps
+    narrower filled/outlined rectangles (such as narrow shaded table header cells) so touching
+    table cells are not mistaken for separated side-by-side cards."""
+    area = page.rect.width * page.rect.height
+    out = []
+    all_boxes = []
+    for d in drawings:
+        r = d["rect"]
+        if r.width < 10 or r.height < 12 or r.width * r.height > 0.6 * area:
+            continue
+        fill, op = d.get("fill"), d.get("fill_opacity")
+        filled = fill is not None and min(fill) < 0.985 and (op is None or op > 0.05)
+        outlined = "s" in (d.get("type") or "") and d.get("color") is not None and (d.get("width") or 0) > 0
+        if not (filled or outlined):
+            continue
+        rect = (r.x0, r.y0, r.x1, r.y1)
+        if not any(all(abs(a - b) <= 2 for a, b in zip(rect, o)) for o in all_boxes):
+            all_boxes.append(rect)
+        if r.width < 60 or r.height < 20:
+            continue
+        if any(all(abs(a - b) <= 2 for a, b in zip(rect, o)) for o in out):
+            continue
+        if any(rect[0] <= (w[0] + w[2]) / 2 <= rect[2] and rect[1] <= (w[1] + w[3]) / 2 <= rect[3]
+               for w in words):
+            out.append(rect)
+    return out, all_boxes
+
+
+def _side_by_side(panels, all_boxes=()):
+    """Panels that sit next to another panel: overlapping vertically by at least half the
+    shorter one and separated horizontally by a visible empty gap. Touching table cells
+    (including narrow shaded cells bridging two wider cells) do not qualify."""
+    found = set()
+    for i, a in enumerate(panels):
+        # the nearest panel to the right on the same band; a gap to it separates the two
+        right = [(b[0], j) for j, b in enumerate(panels)
+                 if j != i and b[0] > a[0] + 2
+                 and min(a[3], b[3]) - max(a[1], b[1]) >= 0.5 * min(a[3] - a[1], b[3] - b[1])]
+        if right:
+            x, j = min(right)
+            if x >= a[2] + 4:
+                # If another filled/outlined box sits in the gap touching ``a`` on the same band
+                # (e.g. a narrow <60pt shaded table header cell), ``a`` and ``b`` are table cells.
+                bridged = any(
+                    bx0 <= a[2] + 3 and bx1 >= a[2] + 4 and bx0 < x
+                    and min(a[3], by1) - max(a[1], by0) >= 0.5 * min(a[3] - a[1], by1 - by0)
+                    for bx0, by0, bx1, by1 in all_boxes
+                    if not all(abs(p - q) <= 2 for p, q in zip((bx0, by0, bx1, by1), a))
+                )
+                if not bridged:
+                    found.update((i, j))
+    return [panels[i] for i in sorted(found)]
+
+
+def _spans_panels(bounds, panels, all_boxes=()):
+    """True when a table candidate covers two side-by-side panels."""
+    x0, y0, x1, y1 = bounds
+    inside = [p for p in panels
+              if p[0] >= x0 - 3 and p[2] <= x1 + 3 and p[1] >= y0 - 3 and p[3] <= y1 + 3
+              or _center_in(p, bounds)]
+    return len(_side_by_side(inside, all_boxes)) >= 2
+
+
+def _xy_cut(units):
+    """Order (rect, payload) units for reading: split into rows along horizontal gaps, rows
+    into columns along vertical gaps, recursively; units that cannot be separated keep top-down,
+    left-to-right order."""
+    if len(units) <= 1:
+        return [p for _, p in units]
+    for axis in (1, 0):                                  # rows first, then columns
+        ordered = sorted(units, key=lambda u: (u[0][axis], u[0][1 - axis]))
+        groups, end = [], None
+        for u in ordered:
+            if groups and u[0][axis] < end - 1:
+                groups[-1].append(u)
+                end = max(end, u[0][axis + 2])
+            else:
+                groups.append([u])
+                end = u[0][axis + 2]
+        if len(groups) > 1:
+            return [p for g in groups for p in _xy_cut(g)]
+    return [p for _, p in sorted(units, key=lambda u: (round(u[0][1]), u[0][0]))]
+
+
+def _panel_order(items, panels):
+    """Reading order for a page laid out in boxes: each box is read as a whole, boxes in a row
+    from left to right, columns of boxes top to bottom. Items record their box so that call-outs
+    from different boxes are not merged into one quote."""
+    def rect(it):
+        return (it["x"], it["y"], max(it.get("x1", it["x"] + 1), it["x"] + 1),
+                max(it.get("y1", it["y"] + 1), it["y"] + 1))
+
+    def box_of(it):
+        x0, y0, x1, y1 = rect(it)
+        hits = [p for p in panels if p[0] - 3 <= x0 and x1 <= p[2] + 3 and p[1] - 3 <= y0 and y1 <= p[3] + 3]
+        return min(hits, key=lambda p: (p[2] - p[0]) * (p[3] - p[1])) if hits else None
+
+    members, units = {}, []
+    for it in items:
+        box = box_of(it)
+        if box is None:
+            units.append((rect(it), [it]))
+        else:
+            it["box"] = panels.index(box)
+            members.setdefault(box, []).append(it)
+    for box, its in members.items():
+        inner = _xy_cut([(rect(it), it) for it in its])
+        units.append((box, inner))
+    return [it for group in _xy_cut(units) for it in group]
+
+
 def _merge_inline_headings(items):
     """Merge adjacent headings on the same baseline (e.g. a number in 20pt followed by a
     title in 14pt on one line) into a single heading using the more prominent level."""
@@ -1884,14 +2090,17 @@ def convert(pdf_bytes: bytes, options: Options | None = None) -> Result:
         spans = [sp for b in d["blocks"] if not b["type"] for l in b["lines"] for sp in l["spans"]]
         drawings = D.drawings[pno]
         regions = []
-        ruled, rules, vruled, detected, fallback, _ = D.page_tables[pno]
+        ruled, rules, vruled, detected, fallback, _, panels, side_by_side, all_boxes = D.page_tables[pno]
         # explicit ruled grids and vertical-rule tables use their drawn columns; other detected
         # tables use text geometry; horizontal-rule tables are found here when no detector did
         jobs = [(b, c, "ruled") for b, c in ruled] \
             + [(b, (cells, cols), "vruled") for b, cells, cols in vruled] \
             + [(t.bbox, t, "detected") for t in detected] \
             + [(b, c, "rules") for b, c in fallback]
+        # separate boxes set side by side (cards on a slide) are a layout, not a table
         for bounds, data, kind in jobs:
+            if side_by_side and _spans_panels(bounds, side_by_side, all_boxes):
+                continue
             if kind == "ruled":
                 got = _extract_table(page, bounds, data, spans, D, res.warnings, rules, drawings)
             elif kind == "vruled":
@@ -1907,8 +2116,8 @@ def convert(pdf_bytes: bytes, options: Options | None = None) -> Result:
                 continue
             rows, header, region, columns = got
             regions.append(region)
-            items.append(dict(kind="table", y=region[1], x=region[0], rows=rows,
-                              header=header, columns=columns))
+            items.append(dict(kind="table", y=region[1], x=region[0], x1=region[2], y1=region[3],
+                              rows=rows, header=header, columns=columns))
 
         fills = []
         for dr in drawings:
@@ -1934,7 +2143,8 @@ def convert(pdf_bytes: bytes, options: Options | None = None) -> Result:
                     continue
                 figno += 1
                 ext = b.get("ext", "png")
-                items.append(dict(kind="image", y=bb[1], x=bb[0], n=figno, ext=ext, data=b["image"], page=pno + 1))
+                items.append(dict(kind="image", y=bb[1], x=bb[0], x1=bb[2], y1=bb[3], n=figno, ext=ext,
+                                  data=b["image"], page=pno + 1))
                 continue
             lines = []
             for l in b["lines"]:
@@ -1964,7 +2174,7 @@ def convert(pdf_bytes: bytes, options: Options | None = None) -> Result:
                     row_x0 = min(sp["bbox"][0] for sp in row_spans)
                     row_x1 = max(sp["bbox"][2] for sp in row_spans)
                     row_line = {"bbox": (row_x0, y, row_x1, row_y1), "spans": row_spans}
-                    items.append(dict(kind="cols", y=y, x=row_x0, y1=row_y1,
+                    items.append(dict(kind="cols", y=y, x=row_x0, x1=row_x1, y1=row_y1,
                                       end_full=D._is_full(pno, row_line),
                                       end_space=_line_text(row_line) != _line_text(row_line).rstrip(),
                                       cells=[_esc_cell(spans_to_md([{"spans": c}])) for c in cells]))
@@ -1989,10 +2199,13 @@ def convert(pdf_bytes: bytes, options: Options | None = None) -> Result:
                                        level=lv,
                                        text=spans_to_md(gl, markup=False, separator=separator), callout=callout))
                 elif not callout and _looks_like_code(D, gl):
-                    items.append(dict(kind="code", y=y, x=x, text=_code_md(gl)))
+                    items.append(dict(kind="code", y=y, x=x, x1=max(l["bbox"][2] for l in gl),
+                                       y1=gl[-1]["bbox"][3], text=_code_md(gl)))
                 else:
                     prev_item = None
-                    for part in _split_items(D, pno, gl):
+                    box = min((p for p in panels if _inside(bb, p)),
+                              key=lambda p: (p[2] - p[0]) * (p[3] - p[1]), default=None)
+                    for part in _split_items(D, pno, gl, box):
                         text = _para_md(part, separator)
                         last = part[-1]
                         # consecutive Markdown list items ("1." / "-") stay together as one list
@@ -2000,15 +2213,18 @@ def convert(pdf_bytes: bytes, options: Options | None = None) -> Result:
                         tm = _NUM_ITEM_RE.match(text)
                         if pm and tm and (pm.group(0) == "- ") == (tm.group(0) == "- "):
                             prev_item["text"] += "\n" + text
-                            prev_item.update(y1=last["bbox"][3], end_full=D._is_full(pno, last),
+                            prev_item.update(y1=last["bbox"][3],
+                                             x1=max(prev_item["x1"], max(l["bbox"][2] for l in part)),
+                                             end_full=_ends_full(D, pno, last, box),
                                              end_space=_line_text(last) != _line_text(last).rstrip())
                             continue
                         kind = "callout" if callout else "para"
                         if kind == "para" and part[0]["bbox"][1] > page.rect.height * 0.92:
                             kind = "margin"
                         prev_item = dict(kind=kind, y=part[0]["bbox"][1],
-                                         x=part[0]["bbox"][0], text=text, y1=last["bbox"][3],
-                                         end_full=D._is_full(pno, last),
+                                         x=part[0]["bbox"][0], x1=max(l["bbox"][2] for l in part),
+                                         text=text, y1=last["bbox"][3],
+                                         end_full=_ends_full(D, pno, last, box),
                                          end_space=_line_text(last) != _line_text(last).rstrip())
                         items.append(prev_item)
 
@@ -2030,6 +2246,10 @@ def convert(pdf_bytes: bytes, options: Options | None = None) -> Result:
 
         items = _merge_inline_headings(items)
         items.sort(key=lambda it: (round(it["y"]), it["x"]))
+        if side_by_side:
+            # a page laid out in boxes: read box by box, rows of boxes left to right
+            items = _panel_order(items, panels)
+            bands = []
         for top, bottom, gutter in bands:
             positions = [i for i, item in enumerate(items) if top <= item["y"] < bottom]
             ordered = sorted((items[i] for i in positions),
@@ -2244,7 +2464,8 @@ def _render(blocks, D: _Doc, opts: Options, res: Result) -> str:
             parts.append(b["text"])
         elif k == "callout":
             body = "> " + b["text"].replace("\n", "\n> ")
-            if parts and parts[-1].startswith("> ") and i > 0 and blocks[i - 1]["kind"] == "callout":
+            if parts and parts[-1].startswith("> ") and i > 0 and blocks[i - 1]["kind"] == "callout" \
+                    and blocks[i - 1].get("box") == b.get("box"):
                 title_only = re.fullmatch(r"> \*\*[^*\n]+\*\*", parts[-1]) is not None
                 parts[-1] += ("\n" if title_only else "\n>\n") + body
             else:

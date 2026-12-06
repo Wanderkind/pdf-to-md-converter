@@ -339,6 +339,33 @@ def build() -> bytes:
         for ci, s in enumerate(vals, 1):
             text(p, oxs[ci] + 8, oys[ri] + 13, s, "helv", 9, INK)
 
+    # ---- page 8: slide-style boxes ------------------------------------------------------
+    p = doc.new_page(width=W, height=H)
+    chrome(p, 8)
+    h2(p, 80, "7. Slide-style boxes")
+    y = para(p, 108, "Presentation exports often place every word on its own without space "
+                     "characters and set short notes in boxes side by side. Word gaps become "
+                     "spaces again, the boxes are read one at a time, and short lines inside a "
+                     "box keep their line breaks.")
+
+    def slide_words(x, yy, words, size):
+        """Words placed one by one, 0.3 em apart, with no space characters between them."""
+        for w in words:
+            text(p, x, yy, w, KR, size)
+            x += drawn_width(w, KR, size) + 0.3 * size
+
+    cards = ((["보관", "규칙"], (["무거운", "상자는", "아래"], ["가벼운", "상자는", "위"])),
+             (["운반", "순서"], (["입구에서", "먼"], ["칸부터", "채운다"])),
+             (["점검", "주기"], (["매주", "월요일"], ["표를", "갱신한다"])))
+    cw, gutter = 150, 12
+    top = y + 12
+    for i, (head, body) in enumerate(cards):
+        x0 = LEFT + i * (cw + gutter)
+        p.draw_rect(pymupdf.Rect(x0, top, x0 + cw, top + 96), color=RULE, fill=SHADE, width=0.6)
+        slide_words(x0 + 12, top + 26, head, 13)
+        for j, line in enumerate(body):
+            slide_words(x0 + 12, top + 52 + j * 18, line, 10)
+
     doc.subset_fonts()
     return doc.tobytes(garbage=3, deflate=True)
 

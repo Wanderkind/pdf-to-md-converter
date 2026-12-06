@@ -293,6 +293,36 @@ class ManuscriptAndMathTests(unittest.TestCase):
         self.assertIn("pageSize=100", res.markdown)
         self.assertTrue(res.stats["text_complete"], res.stats)
 
+    def test_shaded_header_table_with_narrow_columns_not_dropped_as_cards(self):
+        # Touching shaded header cells where narrow (<60pt) columns sit between wider (>=60pt)
+        # columns must stay a table and must not be mistaken for separated side-by-side cards.
+        with pymupdf.open() as doc:
+            p = doc.new_page(width=595, height=842)
+            xs = [60.0, 130.0, 175.0, 325.0, 370.0, 500.0]  # widths: 70, 45, 150, 45, 130
+            ys = [120.0, 144.0, 170.0, 196.0]              # header height 24 >= 20
+            for c in range(len(xs) - 1):
+                p.draw_rect(pymupdf.Rect(xs[c], ys[0], xs[c + 1], ys[1]),
+                            color=None, fill=(0.92, 0.92, 0.92))
+            for y in ys:
+                p.draw_line((xs[0] - 0.25, y), (xs[-1] + 0.25, y), width=0.5)
+            for x in xs:
+                p.draw_line((x, ys[0]), (x, ys[-1]), width=0.5)
+            rows = [
+                ("Record", "Code", "Observation", "Flag", "Detail"),
+                ("Entry 1", "Y", "Tracked after completion", "N", "No event"),
+                ("Entry 2", "NR", "Not stated in report", "NR", "Not stated"),
+            ]
+            for r, vals in enumerate(rows):
+                for c, val in enumerate(vals):
+                    p.insert_text((xs[c] + 4, ys[r] + 15), val, fontsize=9)
+            pdf = doc.tobytes()
+
+        res = convert(pdf)
+        self.assertEqual(res.stats["tables"], 1, res.markdown)
+        self.assertIn("| **Record** | **Code** | **Observation** | **Flag** | **Detail** |", res.markdown)
+        self.assertIn("| Entry 1 | Y | Tracked after completion | N | No event |", res.markdown)
+        self.assertTrue(res.stats["text_complete"], res.stats)
+
 
 if __name__ == "__main__":
     unittest.main()
