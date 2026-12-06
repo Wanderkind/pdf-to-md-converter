@@ -20,6 +20,7 @@ themes in the Appearance panel.
 | Ruled / shaded tables | Pipe tables, rebuilt cell by cell from word positions (wrapped cells, split header cells, bold cells) |
 | Tables without vertical rules ("three-line" tables, shaded bands) | Found from horizontal rules and white-space columns even when PyMuPDF's table finder misses them (as the web engine does); in open tables a row starts where the first column has text, so wrapped cells stay in their row |
 | Tables with vertical rules only (e.g. parts lists with stacked vertical segments and one header rule) | Single pipe table with columns from the aligned vertical rules and the visible header row; separated spans inside cells are joined with spaces |
+| Open-sided ruled tables (no outer left/right borders) and vertically merged cells (`rowspan`) | Outer columns inferred from horizontal rules; shaded or thick-bordered header rows detected; merged-cell text placed on the first row of its vertical span |
 | Text hidden under opaque shapes painted over it (e.g. whited-out text with a replacement on top) | Excluded from the Markdown per character, excluded from the text check as its own category, and summarised once from `stats["hidden_words"]` / `stats["hidden_pages"]`. Text in invisible rendering mode, such as the OCR layer of a scanned page, is kept |
 | Same-baseline headings in mixed font sizes | Merged into a single heading using the more prominent level |
 | Header-less key/value tables | Table with an empty header row |

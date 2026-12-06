@@ -92,6 +92,10 @@ class Showcase(unittest.TestCase):
                       "| BX 401 | 2 | Cedar crate | North aisle |\n"
                       "| BX 402 | 5 | Map tube | East rack |\n"
                       "| BX 403 | 1 | Ledger binder | South vault |", md)
+        self.assertIn("| **Group** | **Crate** | **Wing** | **Count** |\n|---|---|---|---|\n"
+                      "| Priority | CR-01 | North | 12 |\n"
+                      "| Standard | CR-02 | East | 24 |\n"
+                      "|  | CR-03 | South | 18 |", md)
 
     def test_remove_images_mode(self):
         res = convert(self.pdf, Options(remove_images=True))

@@ -251,5 +251,107 @@ class RemoveImages(unittest.TestCase):
                 cli_main([in_path, "--no-images", "--embed-images"])
 
 
+class OpenSidedTablesAndNoticeLayouts(unittest.TestCase):
+    def test_open_sided_table_with_rowspans_and_shaded_header(self):
+        # 4 columns with only 3 internal vertical rules, no outer left/right borders,
+        # grey shaded non-bold header row, thick top/header/bottom rules, and rowspans in col 0.
+        xs = [80, 150, 280, 390, 470]
+        ys = [200, 230, 250, 270, 290, 310, 330, 350]  # header + 6 rows (1 + 2 + 3)
+
+        def draw(p):
+            # Shaded header cells (non-white fill, regular font)
+            for i in range(4):
+                p.draw_rect(pymupdf.Rect(xs[i], ys[0], xs[i + 1], ys[1]),
+                            color=None, fill=(0.85, 0.85, 0.85))
+            # Internal vertical lines only (no outer left/right borders)
+            for x in xs[1:-1]:
+                p.draw_line((x, ys[0]), (x, ys[-1]), width=0.3)
+            # Full-width horizontal lines: top, header, after row 1, after row 3, bottom
+            for y, w in ((ys[0], 1.6), (ys[1], 1.6), (ys[2], 0.3), (ys[4], 0.3), (ys[7], 1.6)):
+                p.draw_line((xs[0], y), (xs[-1], y), width=w)
+            # Partial horizontal lines (col 0 vertically merged across rows 2-3 and 4-6)
+            for y in (ys[3], ys[5], ys[6]):
+                p.draw_line((xs[1], y), (xs[-1], y), width=0.3)
+            # Header text (non-bold)
+            for i, h in enumerate(("Tier", "Team", "City", "Award")):
+                p.insert_text((xs[i] + 10, ys[0] + 19), h, fontsize=10)
+            # Row 1 (single row)
+            for i, v in enumerate(("Gold", "Alpha", "Rome", "500")):
+                p.insert_text((xs[i] + 10, ys[1] + 14), v, fontsize=10)
+            # Rows 2-3 (rowspan=2 in col 0, label vertically centred on the border)
+            p.insert_text((xs[0] + 10, ys[3] + 3), "Silver", fontsize=10)
+            for ri, vals in ((2, ("Beta", "Oslo", "300")), (3, ("Gamma", "Lima", "300"))):
+                for ci, v in enumerate(vals, 1):
+                    p.insert_text((xs[ci] + 10, ys[ri] + 14), v, fontsize=10)
+            # Rows 4-6 (rowspan=3 in col 0, label vertically centred in middle row)
+            p.insert_text((xs[0] + 10, ys[5] + 14), "Bronze", fontsize=10)
+            for ri, vals in ((4, ("Delta", "Bern", "100")),
+                             (5, ("Epsilon", "Cork", "100")),
+                             (6, ("Zeta", "Lyon", "100"))):
+                for ci, v in enumerate(vals, 1):
+                    p.insert_text((xs[ci] + 10, ys[ri] + 14), v, fontsize=10)
+
+        res = convert(_pdf(draw))
+        self.assertEqual(res.stats["tables"], 1, res.markdown)
+        self.assertTrue(res.stats["text_complete"], res.stats["missing"])
+        self.assertEqual(res.stats["extra"], {})
+        expected = (
+            "| **Tier** | **Team** | **City** | **Award** |\n"
+            "|---|---|---|---|\n"
+            "| Gold | Alpha | Rome | 500 |\n"
+            "| Silver | Beta | Oslo | 300 |\n"
+            "|  | Gamma | Lima | 300 |\n"
+            "| Bronze | Delta | Bern | 100 |\n"
+            "|  | Epsilon | Cork | 100 |\n"
+            "|  | Zeta | Lyon | 100 |"
+        )
+        self.assertIn(expected, res.markdown)
+
+    def test_white_line_background_polygons_do_not_create_tables_or_hide_text(self):
+        def draw(p):
+            for i, line in enumerate(("First notice line.", "Second notice line.", "Third notice line.")):
+                y0, y1 = 100 + i * 20, 118 + i * 20
+                sh = p.new_shape()
+                sh.draw_polyline([(80, y0), (80, y1), (500, y1), (500, y0)])
+                sh.finish(fill=(1, 1, 1), color=None, closePath=True)
+                sh.commit()
+                p.insert_text((90, y0 + 13), line, fontsize=11)
+        res = convert(_pdf(draw))
+        self.assertEqual(res.stats["tables"], 0, res.markdown)
+        self.assertEqual(res.stats["hidden_words"], 0)
+        self.assertTrue(res.stats["text_complete"])
+
+    def test_single_page_headings_and_bottom_signature(self):
+        def draw(p):
+            p.insert_text((120, 100), "Annual Program Announcement", fontsize=15)
+            p.insert_text((80, 150), "This single-page notice lists the schedule and guidelines for applicants.", fontsize=11)
+            p.insert_text((80, 200), "Key Dates", fontsize=13.5)
+            p.insert_text((80, 230), "Applications close on the final Friday of the month.", fontsize=11)
+            # Large standalone issuer signature at the very bottom of the page
+            p.insert_text((200, 720), "Office Director", fontsize=24)
+        res = convert(_pdf(draw))
+        self.assertIn("\n# Annual Program Announcement\n", res.markdown)
+        self.assertIn("\n## Key Dates\n", res.markdown)
+        self.assertIn("\n**Office Director**\n", res.markdown)
+        self.assertNotIn("# Office Director", res.markdown)
+        self.assertTrue(res.stats["text_complete"])
+
+    def test_centred_wrapped_paragraph_merges_across_blocks(self):
+        def draw(p):
+            # Full-width centred line followed directly by a centred continuation line
+            line1 = "The review panel carefully examined every submitted proposal and prepared a com-"
+            w1 = pymupdf.get_text_length(line1, fontname="helv", fontsize=11)
+            x1 = (595 - w1) / 2
+            p.insert_text((x1, 150), line1, fontsize=11)
+            line2 = "plete summary of the selected projects."
+            w2 = pymupdf.get_text_length(line2, fontname="helv", fontsize=11)
+            x2 = (595 - w2) / 2
+            p.insert_text((x2, 165), line2, fontsize=11)
+            p.insert_text((60, 220), "The complete record is archived in the main office.", fontsize=11)
+        res = convert(_pdf(draw))
+        self.assertIn("prepared a complete summary of the selected projects.", res.markdown)
+        self.assertTrue(res.stats["text_complete"], res.stats["missing"])
+
+
 if __name__ == "__main__":
     unittest.main()

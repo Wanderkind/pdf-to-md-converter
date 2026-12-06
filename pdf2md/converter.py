@@ -729,25 +729,45 @@ class _Doc:
                         sig[(sp["font"], sp["color"])] += n
         self.body_size = chars.most_common(1)[0][0] if chars else 10.0
         self.body_sig = sig.most_common(1)[0][0] if sig else ("", 0)
+        # A standalone large line at the very bottom of the last page with nothing after it
+        # (e.g. an issuer / signature line on an official notice) is not a section heading.
+        self.signoffs: set[int] = set()
+        if self.pages:
+            last_pno = len(self.pages) - 1
+            last_page, last_d = self.doc[last_pno], self.pages[last_pno]
+            last_lines = [l for b in last_d["blocks"] if not b["type"] for l in b["lines"]
+                          if _line_text(l).strip() and not self.is_running(last_page, l)]
+            last_lines.sort(key=lambda l: (l["bbox"][1], l["bbox"][0]))
+            has_img_after = lambda y: any(b["type"] == 1 and b["bbox"][1] >= y for b in last_d["blocks"])
+            if len(last_lines) >= 2:
+                tail, before_tail = last_lines[-1], last_lines[-2]
+                if self._heading_size([tail]) is not None \
+                        and tail["bbox"][1] > last_page.rect.height * 0.65 \
+                        and tail["bbox"][1] - before_tail["bbox"][3] > 2 * self.body_size \
+                        and not has_img_after(tail["bbox"][1]):
+                    self.signoffs.add(id(tail))
         for pno, (page, d) in enumerate(zip(self.doc, self.pages)):
             for b in d["blocks"]:
                 if b["type"]:
                     continue
                 for l in b["lines"]:
+                    if id(l) in self.signoffs:
+                        continue
                     size = self._heading_size([l])
                     if size is not None:
                         heads[size].add(pno)
-        # sizes within 10% of each other form one level, except sizes used only on page 1
+        # sizes within 10% of each other form one level, except cover-only sizes on page 1
+        multi = len(self.doc) > 1
         clusters: list[list[float]] = []
         for s in sorted(heads, reverse=True):
             prev = clusters[-1] if clusters else None
-            if prev and prev[-1] / s <= 1.1 and heads[s] != {0} and heads[prev[-1]] != {0}:
+            if prev and prev[-1] / s <= 1.1 and not (multi and (heads[s] == {0} or heads[prev[-1]] == {0})):
                 prev.append(s)
             else:
                 clusters.append([s])
         pages_of = [set().union(*(heads[s] for s in c)) for c in clusters]
         self.levels: dict[float, int] = {}
-        title = 0 if clusters and pages_of[0] == {0} else None
+        title = 0 if multi and clusters and pages_of[0] == {0} else None
         self.title_size = clusters[0][0] if title is not None else None
         lvl = 2 if title is not None else 1
         for ci, c in enumerate(clusters):
@@ -784,16 +804,37 @@ class _Doc:
 
     def heading_level(self, line_or_lines):
         lines = line_or_lines if isinstance(line_or_lines, list) else [line_or_lines]
+        if any(id(l) in self.signoffs for l in lines):
+            return 0
         size = self._heading_size(lines)
         return None if size is None else self.levels.get(size)
 
 
 # --------------------------------------------------------------------------- tables
 
+def _stroked_h_lines(drawings, min_len=20.0):
+    """Visible stroked horizontal segments as (x0, x1, y, width)."""
+    segs = []
+    for d in drawings:
+        if d["type"] == "f":
+            continue
+        col = d.get("color")
+        if col is not None and min(col) >= 0.985:
+            continue
+        w = d.get("width") or 0.0
+        for it in d["items"]:
+            if it[0] == "l":
+                a, b = it[1], it[2]
+                if abs(a.y - b.y) < 0.8 and abs(a.x - b.x) >= min_len:
+                    segs.append((min(a.x, b.x), max(a.x, b.x), (a.y + b.y) / 2, w))
+    return segs
+
+
 def _ruled_grids(drawings):
     """Use drawn boundaries when they explicitly describe a complete ruled grid."""
     horizontal = collections.defaultdict(set)
     vertical = collections.defaultdict(list)
+    all_h = []
     for drawing in drawings:
         if drawing["type"] == "f":
             continue
@@ -805,15 +846,21 @@ def _ruled_grids(drawings):
             y0, y1 = sorted((round(first.y, 1), round(last.y, 1)))
             if y0 == y1 and x1 - x0 >= 30:
                 horizontal[x0, x1].add(y0)
+                all_h.append((x0, x1, y0))
             elif x0 == x1 and y1 - y0 >= 6:
                 vertical[x0].append((y0, y1))
 
     grids = []
 
     def save_grid(left, right, rows):
-        # Leave merged or irregular cells to the general detector.
+        # Leave merged or irregular cells (including partial row-dividing rules for rowspans)
+        # to _vertical_rule_tables / the general detector.
         if len(rows) >= 2 and len({tuple(cell[0] for cell in row) for row in rows}) == 1:
-            grids.append(((left, rows[0][0][1], right, rows[-1][0][3]), rows))
+            top, bottom = rows[0][0][1], rows[-1][0][3]
+            if any(top + 2 < hy < bottom - 2 and hx0 >= left - 2 and hx1 <= right + 2
+                   and (hx1 - hx0) < (right - left) - 4 for hx0, hx1, hy in all_h):
+                return
+            grids.append(((left, top, right, bottom), rows))
 
     for (left, right), stops in horizontal.items():
         rows = []
@@ -832,11 +879,24 @@ def _ruled_grids(drawings):
 
 def _horizontal_rules(page, drawings):
     """Horizontal rules as (x0, x1, y): drawn lines, hairline rectangles, and the top and
-    bottom edges of filled bands (shaded table rows)."""
+    bottom edges of non-white filled bands (shaded table rows)."""
     segs = []
     for d in drawings:
+        fill = d.get("fill")
+        shaded = fill is not None and min(fill) < 0.985
+        if d["type"] == "f":
+            if shaded:
+                r = d["rect"]
+                if r.width >= 40 and r.height <= 0.8 * page.rect.height:
+                    if r.height <= 2.5:
+                        segs.append((r.x0, r.x1, (r.y0 + r.y1) / 2))
+                    else:
+                        segs += [(r.x0, r.x1, r.y0), (r.x0, r.x1, r.y1)]
+            continue
+        col = d.get("color")
+        visible_stroke = col is None or min(col) < 0.985
         for it in d["items"]:
-            if it[0] == "l":
+            if it[0] == "l" and visible_stroke:
                 a, b = it[1], it[2]
                 if abs(a.y - b.y) < 0.8 and abs(a.x - b.x) >= 40:
                     segs.append((min(a.x, b.x), max(a.x, b.x), (a.y + b.y) / 2))
@@ -844,9 +904,9 @@ def _horizontal_rules(page, drawings):
                 r = it[1]
                 if r.width < 40 or r.height > 0.8 * page.rect.height:
                     continue
-                if r.height <= 2.5:
+                if r.height <= 2.5 and (visible_stroke or shaded):
                     segs.append((r.x0, r.x1, (r.y0 + r.y1) / 2))
-                elif d.get("fill") is not None and min(d["fill"]) < 0.985:
+                elif shaded:
                     segs += [(r.x0, r.x1, r.y0), (r.x0, r.x1, r.y1)]
     return segs
 
@@ -977,12 +1037,16 @@ def _extract_detected_table(page, t, spans, D, warnings, rules=()):
 
 
 def _vertical_rule_tables(drawings, words, taken):
-    """Tables drawn with aligned vertical rules (continuous or stacked row segments) and
-    no horizontal rules between body rows, such as parts lists.
+    """Tables drawn with aligned vertical rules — including vertical-only parts lists
+    (stacked row segments) and open-sided ruled tables (no outer left/right borders,
+    possibly with vertically merged rowspan cells).
     Returns [(bbox, cell_rows_or_none, cols)]."""
     raw_v = []
     for d in drawings:
         if d["type"] == "f":
+            continue
+        col = d.get("color")
+        if col is not None and min(col) >= 0.985:
             continue
         for it in d["items"]:
             if it[0] != "l":
@@ -991,8 +1055,9 @@ def _vertical_rule_tables(drawings, words, taken):
             if abs(a.x - b.x) <= 1.0 and abs(a.y - b.y) >= 6.0:
                 y0, y1 = sorted((a.y, b.y))
                 raw_v.append(((a.x + b.x) / 2, y0, y1))
-    if len(raw_v) < 3:
+    if not raw_v:
         return []
+    h_lines = _stroked_h_lines(drawings)
     # Cluster vertical segments by x (tolerance 3pt) and merge touching segments into runs.
     raw_v.sort(key=lambda s: (s[0], s[1]))
     x_clusters = []
@@ -1016,7 +1081,7 @@ def _vertical_rule_tables(drawings, words, taken):
                 cy0, cy1, pts = y0, y1, [y0, y1]
         if cy1 - cy0 >= 18.0:
             runs.append((x, cy0, cy1, _merge_ys(pts, tol=1.5)))
-    if len(runs) < 3:
+    if not runs:
         return []
     # Group vertical runs that share a vertical band into candidate tables.
     runs.sort(key=lambda r: (r[1], r[0]))
@@ -1036,7 +1101,7 @@ def _vertical_rule_tables(drawings, words, taken):
             groups.append([y0, y1, [r]])
     found = []
     for gy0, gy1, gruns in groups:
-        # Deduplicate close column edges (< 8pt) and require at least 3 edges (>= 2 columns).
+        # Deduplicate close column edges (< 8pt).
         gruns.sort(key=lambda r: r[0])
         col_runs = []
         for r in gruns:
@@ -1045,11 +1110,28 @@ def _vertical_rule_tables(drawings, words, taken):
                     col_runs[-1] = r
             else:
                 col_runs.append(r)
-        if len(col_runs) < 3:
-            continue
         xs = [r[0] for r in col_runs]
         y0 = min(r[1] for r in col_runs)
         y1 = max(r[2] for r in col_runs)
+        # Open-sided tables have horizontal rules extending past the outermost vertical dividers.
+        h_cross = [h for h in h_lines if y0 - 3 <= h[2] <= y1 + 3
+                   and h[0] < xs[-1] - 4 and h[1] > xs[0] + 4]
+        if len(xs) == 1:
+            h_cross = [h for h in h_cross if h[0] < xs[0] - 8 and h[1] > xs[0] + 8]
+        left_ext = [h[0] for h in h_cross if h[0] < xs[0] - 8.0]
+        if len(left_ext) >= 2:
+            lx = min(left_ext)
+            if sum(abs(x - lx) <= 4.0 for x in left_ext) >= 2:
+                xs = [lx] + xs
+        right_ext = [h[1] for h in h_cross if h[1] > xs[-1] + 8.0]
+        if len(right_ext) >= 2:
+            rx = max(right_ext)
+            if sum(abs(x - rx) <= 4.0 for x in right_ext) >= 2:
+                xs = xs + [rx]
+        # Require at least 3 column boundaries (>= 2 columns): a lone vertical line between
+        # two text columns without crossing horizontal rules stays rejected.
+        if len(xs) < 3:
+            continue
         bbox = (xs[0], y0, xs[-1], y1)
         if any(_center_in(bbox, t) or _center_in(t, bbox) for t in taken):
             continue
@@ -1063,7 +1145,28 @@ def _vertical_rule_tables(drawings, words, taken):
         baselines = _merge_ys([(w[1] + w[3]) / 2 for w in inside], tol=4.0)
         if len(used_cols) < 2 or len(baselines) < 2:
             continue
-        # Check if stacked vertical segments define explicit row boundaries.
+        # Case 1: Horizontal rules define the row bands (including partial rules for rowspans).
+        h_ys = _merge_ys([h[2] for h in h_cross], tol=2.0)
+        if len(h_ys) >= 3 and h_ys[0] <= y0 + 5 and h_ys[-1] >= y1 - 5:
+            n_rows, n_cols = len(h_ys) - 1, len(xs) - 1
+            cell_rows = [[None] * n_cols for _ in range(n_rows)]
+            for c in range(n_cols):
+                xl, xr = xs[c], xs[c + 1]
+                r = 0
+                while r < n_rows:
+                    r_start = r
+                    while r + 1 < n_rows:
+                        sep_y = h_ys[r + 1]
+                        if any(abs(hy - sep_y) <= 2.0
+                               and min(hx1, xr) - max(hx0, xl) >= 0.5 * (xr - xl)
+                               for hx0, hx1, hy, _ in h_cross):
+                            break
+                        r += 1
+                    cell_rows[r_start][c] = (xl, h_ys[r_start], xr, h_ys[r + 1])
+                    r += 1
+            found.append(((xs[0], h_ys[0], xs[-1], h_ys[-1]), cell_rows, xs[:-1]))
+            continue
+        # Case 2: Stacked vertical segments define explicit row boundaries (e.g. parts lists).
         all_pts = sorted(pt for r in col_runs for pt in r[3])
         pt_clusters = []
         for pt in all_pts:
@@ -1217,7 +1320,7 @@ def _normalize_cells(cell_rows, sliver=15.0, spacer=8.0, snap=8.0):
     return out
 
 
-def _extract_table(page, bounds, cell_rows, spans, D, warnings, rules=()):
+def _extract_table(page, bounds, cell_rows, spans, D, warnings, rules=(), drawings=()):
     """Rebuild a detected grid using the positions of its actual cells."""
     cell_rows = _normalize_cells(cell_rows)
     best = max(([cell for cell in row if cell] for row in cell_rows), key=len, default=[])
@@ -1280,10 +1383,29 @@ def _extract_table(page, bounds, cell_rows, spans, D, warnings, rules=()):
     first = [cell for cell in grid[0] if cell[0]]
     seps = _separators(rules, bounds[0], bounds[2])
     internal_seps = [s for s in seps if bounds[1] + 2 < s < bounds[3] - 2]
+    row0_top = min((c[1] for c in cell_rows[0] if c), default=bounds[1])
     row0_bot = max((c[3] for c in cell_rows[0] if c), default=bounds[1])
     header_rule = len(internal_seps) == 1 and abs(internal_seps[0] - row0_bot) <= 3.5
+    # A shaded header row (non-white fill covering row 0 but not row 1) or a thicker rule
+    # directly beneath row 0 also identifies a header when the font has no bold flag.
+    shaded_rects = [d["rect"] for d in drawings
+                    if d.get("fill") is not None and min(d["fill"]) < 0.985]
+    row0_cells = [c for c, g in zip(cell_rows[0], grid[0]) if c and g[0]]
+    row1_cells = [c for c in cell_rows[1] if c] if len(cell_rows) > 1 else []
+    shaded_header = bool(row0_cells and shaded_rects) and all(
+        any(_center_in(c, (r.x0, r.y0, r.x1, r.y1)) and r.y1 <= row0_bot + 3 for r in shaded_rects)
+        for c in row0_cells
+    ) and not (row1_cells and all(
+        any(_center_in(c, (r.x0, r.y0, r.x1, r.y1)) for r in shaded_rects) for c in row1_cells
+    ))
+    h_in = [h for h in _stroked_h_lines(drawings)
+            if bounds[1] + 2 < h[2] < bounds[3] - 2
+            and min(h[1], bounds[2]) - max(h[0], bounds[0]) >= 0.5 * (bounds[2] - bounds[0])]
+    w_row0 = max((h[3] for h in h_in if abs(h[2] - row0_bot) <= 3.5), default=0.0)
+    w_body = [h[3] for h in h_in if abs(h[2] - row0_bot) > 3.5 and h[3] > 0]
+    thick_header = w_row0 >= 1.0 and bool(w_body) and w_row0 >= 1.5 * min(w_body)
     header = len(grid) > 1 and len(first) >= max(1, len(best) - 1) \
-        and (all(bold or white for _, bold, white in first) or header_rule)
+        and (all(bold or white for _, bold, white in first) or header_rule or shaded_header or thick_header)
     rows = []
     for row_index, row in enumerate(grid):
         cells = []
@@ -1435,10 +1557,14 @@ def _merge_wrapped_blocks(D: "_Doc", pno: int, blocks, fills, regions):
             similar_size = abs(size - nsize) < 0.6 or abs(heights[0] - heights[1]) < 1
             left = min(l["bbox"][0] for l in prev["lines"] if _line_text(l).strip())
             ends_sentence = re.search(r"[.!?。！？][\"'”’)\]]*\s*$", _line_text(pl))
+            mid_pl = (pl["bbox"][0] + pl["bbox"][2]) / 2
+            mid_nl = (nl["bbox"][0] + nl["bbox"][2]) / 2
+            centered = abs(mid_pl - mid_nl) <= 3 and abs(mid_pl - D.doc[pno].rect.width / 2) <= 15
+            aligned = abs(nl["bbox"][0] - left) <= 3 or centered
             if D._is_full(pno, pl) and not ends_sentence and not _ITEM_RE.match(_line_text(nl)) \
                     and similar_size \
-                    and 0 <= nl["bbox"][1] - pl["bbox"][3] < 0.8 * size \
-                    and abs(nl["bbox"][0] - left) <= 3 \
+                    and -2 <= nl["bbox"][1] - pl["bbox"][3] < 0.8 * size \
+                    and aligned \
                     and D.heading_level(pl) == D.heading_level(nl) and boxes(prev) == boxes(b):
                 bb = prev["bbox"]
                 out[-1] = dict(prev, lines=prev["lines"] + b["lines"],
@@ -1564,10 +1690,10 @@ def convert(pdf_bytes: bytes, options: Options | None = None) -> Result:
             + [(b, c, "rules") for b, c in fallback]
         for bounds, data, kind in jobs:
             if kind == "ruled":
-                got = _extract_table(page, bounds, data, spans, D, res.warnings, rules)
+                got = _extract_table(page, bounds, data, spans, D, res.warnings, rules, drawings)
             elif kind == "vruled":
                 cells, cols = data
-                got = (_extract_table(page, bounds, cells, spans, D, res.warnings, rules)
+                got = (_extract_table(page, bounds, cells, spans, D, res.warnings, rules, drawings)
                        if cells is not None
                        else _build_text_table(page, bounds, cols, spans, D, res.warnings, rules))
             elif kind == "detected":
@@ -1896,7 +2022,11 @@ def verify(pdf_bytes: bytes, markdown: str, D: _Doc | None = None, omitted=()) -
         buf, state = stream
         prev, prev_pno = state
         if prev is not None:
-            aligned = abs(prev["bbox"][0] - line["bbox"][0]) <= 3
+            mid_prev = (prev["bbox"][0] + prev["bbox"][2]) / 2
+            mid_line = (line["bbox"][0] + line["bbox"][2]) / 2
+            centered = prev_pno == pno and abs(mid_prev - mid_line) <= 3 \
+                and abs(mid_prev - D.doc[pno].rect.width / 2) <= 15
+            aligned = abs(prev["bbox"][0] - line["bbox"][0]) <= 3 or centered
             close = prev_pno == pno and -2 <= line["bbox"][1] - prev["bbox"][3] < D.body_size
             previous_text = _line_text(prev)
             continuation = aligned and (close or prev_pno == pno - 1) \
