@@ -69,5 +69,33 @@ class SampleConversion(unittest.TestCase):
         self.assertTrue(base64.b64decode(data).startswith(b"\x89PNG"))
 
 
+class BoxesAndCode(unittest.TestCase):
+    @staticmethod
+    def _pdf(fill, lines, font="helv"):
+        import pymupdf
+        doc = pymupdf.open()
+        page = doc.new_page()
+        page.insert_text((60, 80), "An ordinary paragraph in the body font of this page.", fontname="helv",
+                         fontsize=10)
+        page.insert_text((60, 95), "A second ordinary line keeps the body font the most common one.",
+                         fontname="helv", fontsize=10)
+        if fill is not None:
+            page.draw_rect(pymupdf.Rect(60, 110, 500, 180), color=None, fill=fill)
+        for i, s in enumerate(lines):
+            page.insert_text((70, 130 + i * 12), s, fontname=font, fontsize=9, color=(0.2, 0.2, 0.5))
+        return doc.tobytes()
+
+    def test_tinted_box_is_a_callout_but_white_box_is_not(self):
+        lines = ["Remember to label every box before it leaves the room."]
+        self.assertIn("> Remember to label", convert(self._pdf((0.94, 0.92, 0.86), lines)).markdown)
+        self.assertNotIn("> Remember", convert(self._pdf((1, 1, 1), lines)).markdown)
+
+    def test_short_lines_in_another_font_are_code_but_items_and_korean_are_not(self):
+        self.assertIn("```\nBox {\n", convert(self._pdf(None, ["Box {", "  code", "}"], "cour")).markdown)
+        md = convert(self._pdf(None, ["① 상자를 연다", "② 목록을 쓴다", "③ 옮긴다"], "korea")).markdown
+        self.assertNotIn("```", md)
+        self.assertIn("① 상자를 연다\n\n② 목록을 쓴다", md)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Build a synthetic report PDF that exercises every layout feature the converter handles.
+"""Build the synthetic PDF used by tests/test_converter.py.
 
-Run directly to write tests/sample.pdf (used by the web page's "try a sample" button).
+The web app's sample (web/sample.pdf) is built by tests/showcase_pdf.py.
 """
-import os
 
 import pymupdf
 
@@ -82,8 +81,3 @@ def build() -> bytes:
     return doc.tobytes()
 
 
-if __name__ == "__main__":
-    out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "web", "sample.pdf")
-    with open(out, "wb") as f:
-        f.write(build())
-    print("wrote", os.path.normpath(out))

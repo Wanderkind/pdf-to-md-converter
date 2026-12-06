@@ -19,7 +19,7 @@ def main(out: str = os.path.join(ROOT, "_site")) -> None:
     os.makedirs(os.path.join(out, "pdf2md"))
     shutil.copy(os.path.join(ROOT, "pdf2md", "converter.py"), os.path.join(out, "pdf2md", "converter.py"))
     if not os.path.exists(os.path.join(out, "sample.pdf")):
-        from sample_pdf import build
+        from showcase_pdf import build
         with open(os.path.join(out, "sample.pdf"), "wb") as f:
             f.write(build())
     open(os.path.join(out, ".nojekyll"), "w").close()
