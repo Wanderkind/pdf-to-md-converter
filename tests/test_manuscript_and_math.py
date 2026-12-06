@@ -324,5 +324,50 @@ class ManuscriptAndMathTests(unittest.TestCase):
         self.assertTrue(res.stats["text_complete"], res.stats)
 
 
+    def test_ruled_table_without_top_or_bottom_border_keeps_its_edge_rows(self):
+        # Column rules run from the open top to the open bottom; horizontal rules exist only
+        # between rows and overhang the side rules by 0.25pt. The first and last rows are closed
+        # only by the column rules and must stay in the table.
+        def page(doc, xs, h_ys, v_top, v_bot, rows):
+            p = doc.new_page(width=595, height=842)
+            for y in h_ys:
+                p.draw_line((xs[0] - 0.25, y), (xs[-1] + 0.25, y), width=0.5)
+            for x in xs:
+                p.draw_line((x, v_top), (x, v_bot), width=0.5)
+            for r, vals in enumerate(rows):
+                for c, val in enumerate(vals):
+                    p.insert_text((xs[c] + 6, v_top + 14 + r * 20), val, fontsize=10)
+        with pymupdf.open() as doc:
+            rows = [("41", "Lantern"), ("42", "Compass"), ("43", "Harbor"), ("44", "Meadow")]
+            page(doc, (100.0, 200.0, 480.0), (120.0, 140.0, 160.0), 100.0, 180.0, rows)
+            pdf = doc.tobytes()
+        res = convert(pdf)
+        md = res.markdown
+        self.assertEqual(res.stats["tables"], 1, md)
+        for a, b in rows:
+            self.assertIn(f"| {a} | {b} |", md)
+        self.assertTrue(res.stats["text_complete"], res.stats)
+
+    def test_column_rules_of_uneven_length_add_no_edge_row(self):
+        # Only the outer rules run above the first horizontal rule: no implied top edge, so the
+        # caption above the grid stays outside the table.
+        with pymupdf.open() as doc:
+            p = doc.new_page(width=595, height=842)
+            xs = (100.0, 200.0, 480.0)
+            for y in (120.0, 140.0, 160.0):
+                p.draw_line((xs[0], y), (xs[-1], y), width=0.5)
+            for x, top in zip(xs, (100.0, 120.0, 100.0)):
+                p.draw_line((x, top), (x, 160.0), width=0.5)
+            p.insert_text((106, 114), "Caption line above the grid", fontsize=10)
+            for r, vals in enumerate((("51", "Orchard"), ("52", "Quarry"))):
+                for c, val in enumerate(vals):
+                    p.insert_text((xs[c] + 6, 134 + r * 20), val, fontsize=10)
+            pdf = doc.tobytes()
+        md = convert(pdf).markdown
+        self.assertRegex(md, r"\| \**51\** \| \**Orchard\** \|")   # first grid row (may be a header)
+        self.assertIn("| 52 | Quarry |", md)
+        self.assertIn("\nCaption line above the grid\n", md)      # outside the table
+        self.assertNotIn("| Caption line above the grid", md)
+
 if __name__ == "__main__":
     unittest.main()
