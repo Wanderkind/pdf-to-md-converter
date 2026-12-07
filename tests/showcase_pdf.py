@@ -366,6 +366,84 @@ def build() -> bytes:
         for j, line in enumerate(body):
             slide_words(x0 + 12, top + 52 + j * 18, line, 10)
 
+    # ---- page 9: zebra table, hairline-rectangle grid, Symbol bullets --------------------
+    p = doc.new_page(width=W, height=H)
+    chrome(p, 9)
+    h2(p, 80, "8. More tables, lists and code")
+
+    h3(p, 112, "8.1 Zebra-striped table without lines")
+    zx, zy, zh = (LEFT, 150, 330, RIGHT), 124, 22
+    zrows = (("Bay", "Contents", "Checked"), ("A1", "Archive boxes, sealed", "Monday"),
+             ("A2", "Map tubes and rolled plans", "Tuesday"), ("B1", "Ledger binders", "Monday"),
+             ("B2", "Spare crates, empty", "Friday"))
+    for c in range(3):                                   # dark header, one fill per cell
+        p.draw_rect(pymupdf.Rect(zx[c], zy, zx[c + 1], zy + zh), color=None, fill=ACCENT)
+    for r in range(1, len(zrows)):
+        if r % 2 == 0:
+            p.draw_rect(pymupdf.Rect(zx[0], zy + r * zh, zx[-1], zy + (r + 1) * zh), color=None, fill=SHADE)
+    for r, row in enumerate(zrows):
+        for c, s in enumerate(row):
+            text(p, zx[c] + 8, zy + r * zh + 15, s, "hebo" if r == 0 else "helv", 9.5,
+                 (1, 1, 1) if r == 0 else INK)
+
+    h3(p, 270, "8.2 Table bordered with thin rectangles")
+    gx, gy = (LEFT, 160, 360, RIGHT), (284, 306, 328, 350, 372)
+    grows = (("Code", "Meaning", "Used for"), ("LG", "Ledger of deliveries", "Audit"),
+             ("RT", "Route between depots", "Planning"), ("SL", "Shelf slot", "Lookup"))
+    for y in gy:                                         # word-processor style: one piece per cell
+        for x0, x1 in zip(gx, gx[1:]):
+            p.draw_rect(pymupdf.Rect(x0 + 0.25, y - 0.25, x1 - 0.25, y + 0.25), color=None, fill=INK)
+    for x in gx:
+        for y0, y1 in zip(gy, gy[1:]):
+            p.draw_rect(pymupdf.Rect(x - 0.25, y0, x + 0.25, y0 + 4), color=None, fill=INK)
+            p.draw_rect(pymupdf.Rect(x - 0.25, y0 + 4, x + 0.25, y1), color=None, fill=INK)
+    for r, row in enumerate(grows):
+        for c, s in enumerate(row):
+            text(p, gx[c] + 6, gy[r] + 15, s, "hebo" if r == 0 else "helv", 9.5)
+
+    h3(p, 406, "8.3 Symbol-font bullets, hanging indents and a wrapped link")
+    y = 430
+    for first, rest in (("Check every crate against the ledger before it leaves the bay, and note any",
+                         "difference in the margin of the delivery sheet."),
+                        ("Return empty crates to bay B2 at the end of the day.", None)):
+        p.insert_text((LEFT, y), "·", fontname="symb", fontsize=BODY, color=INK)
+        text(p, LEFT + 14, y, first + (" " if rest else ""))
+        if rest:
+            y += 15
+            text(p, LEFT + 14, y, rest)
+        y += 20
+    p.insert_text((LEFT, y), "·", fontname="symb", fontsize=BODY, color=INK)
+    text(p, LEFT + 14, y, "Handbook: https://example.org/warehouse/handbook/receiving-and-dispatch-ch")
+    text(p, LEFT + 14, y + 15, "ecklist")
+
+    # ---- page 10: monospace listing, display equation, stacked cards ----------------------
+    p = doc.new_page(width=W, height=H)
+    chrome(p, 10)
+    h3(p, 80, "8.4 Monospace listing")
+    y = para(p, 100, "A listing set in a monospace font, one line at a time, becomes a code block "
+                     "with its indentation kept.")
+    for i, (x, s) in enumerate(((LEFT + 10, "storage/"), (LEFT + 26, "bay_a1.csv"), (LEFT + 26, "bay_a2.csv"),
+                                (LEFT + 10, 'count = rows("bay_a1.csv") + rows("bay_a2.csv")'))):
+        p.insert_text((x, y + 8 + i * 12), s, fontname="cour", fontsize=9, color=CODE)
+
+    h3(p, y + 80, "8.5 Display equation")
+    y = para(p, y + 100, "The load on one shelf is the sum of the crate weights,")
+    text(p, 250, y + 6, "L = w1 + w2 + w3,")
+    text(p, RIGHT - 18, y + 6, "(1)")
+    y = para(p, y + 30, "where each weight is read from the ledger.")
+
+    h3(p, y + 18, "8.6 Stacked cards with number badges")
+    y += 34
+    for i, (num, title, body) in enumerate((("01", "Receive", "Count the crates and sign the delivery sheet."),
+                                            ("02", "Store", "Place each crate in the bay named on its label."),
+                                            ("03", "Dispatch", "Check the ledger again before the van leaves."))):
+        top = y + i * 52
+        p.draw_rect(pymupdf.Rect(LEFT, top, RIGHT, top + 44), color=RULE, fill=(1, 1, 1), width=0.6, radius=0.12)
+        p.draw_rect(pymupdf.Rect(LEFT + 10, top + 7, LEFT + 32, top + 27), color=None, fill=SHADE, radius=0.2)
+        text(p, LEFT + 14, top + 20, num, "hebo", 9.5, ACCENT)
+        text(p, LEFT + 40, top + 20, title, "hebo", 10.5)
+        text(p, LEFT + 40, top + 35, body, size=9.5)
+
     doc.subset_fonts()
     return doc.tobytes(garbage=3, deflate=True)
 

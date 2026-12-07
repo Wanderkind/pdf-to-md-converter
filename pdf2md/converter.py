@@ -1729,11 +1729,11 @@ def _shaded_band_tables(page, drawings, words, taken, finder=()):
             if any(_center_in(bbox, t) or _center_in(t, bbox) for t in taken):
                 continue
             # PyMuPDF's finder read this table as one table (a single table spanning these columns
-            # from this top or above): keep that reading. When it found only fragments, or
-            # nothing, this detector takes over.
+            # from this top or above, over most of its height): keep that reading. When it found
+            # only fragments (such as just the header row), or nothing, this detector takes over.
             pieces = [t for t in finder if min(bbox[2], t[2]) - max(bbox[0], t[0]) > 4
                       and min(bbox[3], t[3]) - max(bbox[1], t[1]) > 4]
-            if len(pieces) == 1 and pieces[0][0] <= bbox[0] + 4 and pieces[0][2] >= bbox[2] - 4                     and pieces[0][1] <= bbox[1] + 4:
+            if len(pieces) == 1 and pieces[0][0] <= bbox[0] + 4 and pieces[0][2] >= bbox[2] - 4                     and pieces[0][1] <= bbox[1] + 4                     and min(pieces[0][3], bbox[3]) - bbox[1] >= 0.6 * (bbox[3] - bbox[1]):
                 continue
             # Only borderless tables: shaded rows inside a grid with vertical rules (drawn lines
             # or hairline rectangles) are a ruled table, read by the grid and table finders.
@@ -2684,12 +2684,16 @@ def _merge_inline_headings(items):
         if not re.fullmatch(r"\d{1,2}", raw):
             continue
         for j, h in enumerate(out):
-            if j == i or h["kind"] != "heading" or h["level"] < 1 or h.get("callout"):
+            if j == i or h.get("callout"):
+                continue
+            # a heading, or a one-line bold label (a card title) on the same line
+            label = h["kind"] == "para" and re.fullmatch(r"\*\*[^*\n]+\*\*", h["text"])
+            if not label and (h["kind"] != "heading" or h["level"] < 1):
                 continue
             h_min = min(it["y1"] - it["y"], h["y1"] - h["y"])
             ov = min(it["y1"], h["y1"]) - max(it["y"], h["y"])
             if h_min > 0 and ov >= 0.45 * h_min and 0 <= h["x"] - it.get("x1", it["x"]) <= 30:
-                h["text"] = f"{raw} {h['text']}".strip()
+                h["text"] = f"**{raw} {h['text'][2:-2]}**" if label else f"{raw} {h['text']}".strip()
                 h["x"] = min(h["x"], it["x"])
                 drop.add(i)
                 break
