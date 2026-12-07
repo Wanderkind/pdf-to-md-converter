@@ -129,10 +129,12 @@ class ZebraDetectorYields(unittest.TestCase):
         args = (p, p.get_drawings(), p.get_text("words"), [])
         self.assertTrue(_shaded_band_tables(*args))                         # nothing found: claims it
         self.assertEqual(_shaded_band_tables(*args, finder=[box]), [])      # read whole: yields
-        top = (box[0], box[1] - 30, box[2], box[1] + 40)                    # a table starting above
+        top = (box[0], box[1] - 30, box[2], box[3])                         # a table starting above
         self.assertEqual(_shaded_band_tables(*args, finder=[top]), [])
         pieces = [(box[0], box[1], box[2], box[1] + 40), (box[0], box[1] + 50, box[2], box[3])]
         self.assertTrue(_shaded_band_tables(*args, finder=pieces))          # fragments: claims it
+        header = (box[0], box[1], box[2], box[1] + 22)
+        self.assertTrue(_shaded_band_tables(*args, finder=[header]))        # header row only: claims it
 
     def test_shaded_rows_inside_vertical_rules_are_a_ruled_table(self):
         doc = pymupdf.open()

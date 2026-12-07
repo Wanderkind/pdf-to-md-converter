@@ -107,6 +107,25 @@ class Showcase(unittest.TestCase):
                     "### 점검 주기\n\n매주 월요일\n\n표를 갱신한다\n")
         self.assertIn(expected, md)
 
+    def test_more_tables_lists_and_code(self):
+        md = self.md
+        self.assertIn("\n## 8. More tables, lists and code\n", md)
+        self.assertIn("| **Bay** | **Contents** | **Checked** |\n|---|---|---|\n"   # zebra, no lines
+                      "| A1 | Archive boxes, sealed | Monday |\n", md)
+        self.assertIn("| B2 | Spare crates, empty | Friday |", md)
+        self.assertIn("| **Code** | **Meaning** | **Used for** |\n|---|---|---|\n"  # thin rectangles
+                      "| LG | Ledger of deliveries | Audit |\n", md)
+        self.assertIn("- Check every crate against the ledger before it leaves the bay, and note any "  # Symbol bullet
+                      "difference in the margin of the delivery sheet.", md)
+        self.assertIn("- Handbook: https://example.org/warehouse/handbook/receiving-and-dispatch-checklist", md)
+        self.assertIn('```\nstorage/\n    bay_a1.csv\n    bay_a2.csv\n'                 # monospace
+                      'count = rows("bay_a1.csv") + rows("bay_a2.csv")\n```', md)
+        self.assertIn("\nL = w1 + w2 + w3, (1)\n", md)                              # display equation
+        self.assertNotIn("| L = w1", md)
+        self.assertIn("**01 Receive**\n\nCount the crates and sign the delivery sheet.\n\n"  # badges
+                      "**02 Store**", md)
+        self.assertEqual(self.res.stats["tables"], 7)
+
     def test_remove_images_mode(self):
         res = convert(self.pdf, Options(remove_images=True))
         self.assertNotIn("![", res.markdown)
