@@ -774,11 +774,14 @@ class _Doc:
                 found = []
                 self.table_warnings.append(f"page {pno + 1}: table detection failed ({e})")
             ruled = _ruled_grids(drawings)
-            rules = _horizontal_rules(page, drawings)
             page_words = self.words(pno)
+            rules = _horizontal_rules(page, drawings, page_words)
             vruled = _vertical_rule_tables(drawings, page_words, [b for b, _ in ruled])
             claimed = [b for b, _ in ruled] + [b for b, _, _ in vruled]
-            banded = _shaded_band_tables(page, drawings, page_words, claimed)
+            # zebra detection is for tables the table finder misses or breaks into fragments;
+            # a table it reads whole is left to it
+            found_ok = [t.bbox for t in found if not _is_vector_diagram(t, drawings)]
+            banded = _shaded_band_tables(page, drawings, page_words, claimed, finder=found_ok)
             claimed = claimed + [b for b, _, _ in banded]
             detected = [t for t in found
                         if not _is_vector_diagram(t, drawings)
@@ -1133,10 +1136,11 @@ def _stroked_h_lines(drawings, min_len=20.0):
 
 def _grid_segments(drawings):
     """Extract visible horizontal and vertical table-rule segments from both stroked lines and
-    filled hairline rectangles (width or height <= 2.5pt). Collinear touching horizontal
-    segments (per-cell rules) are merged into continuous horizontal runs.
-    Returns (merged_h, raw_h, raw_v)."""
-    raw_h = []
+    filled hairline rectangles (width or height <= 2.5pt). Collinear touching hairline-rectangle
+    pieces (per-cell borders) are joined into continuous horizontal runs; stroked lines are kept
+    as drawn. Returns (merged_h, raw_h, raw_v)."""
+    raw_h = []                                     # thin rectangles (pieces to be joined)
+    line_h = []                                    # stroked lines, used as drawn
     raw_v = []
     for drawing in drawings:
         dtype = drawing.get("type") or ""
@@ -1169,8 +1173,8 @@ def _grid_segments(drawings):
                 first, last = item[1:]
                 x0, x1 = sorted((first.x, last.x))
                 y0, y1 = sorted((first.y, last.y))
-                if abs(y1 - y0) <= 0.5 and x1 - x0 >= 15:
-                    raw_h.append((x0, x1, (y0 + y1) / 2))
+                if abs(y1 - y0) <= 0.5 and x1 - x0 >= 30:
+                    line_h.append((x0, x1, (y0 + y1) / 2))
                 elif abs(x1 - x0) <= 0.5 and y1 - y0 >= 6:
                     raw_v.append(((x0 + x1) / 2, y0, y1))
             elif item[0] == "re" and (visible_stroke or visible_fill):
@@ -1186,7 +1190,9 @@ def _grid_segments(drawings):
             by_y[-1][1].append((x0, x1, y))
         else:
             by_y.append([y, [(x0, x1, y)]])
-    merged_h = []
+    # Stroked lines are used as drawn: joining per-cell line pieces would turn the partial rules
+    # around merged cells into full-width ones and split such tables into overlapping grids.
+    merged_h = list(line_h)
     for _, segs in by_y:
         segs.sort(key=lambda s: s[0])
         cx0, cx1, ys = segs[0][0], segs[0][1], [segs[0][2]]
@@ -1200,7 +1206,7 @@ def _grid_segments(drawings):
                 cx0, cx1, ys = x0, x1, [y]
         if cx1 - cx0 >= 30:
             merged_h.append((cx0, cx1, sum(ys) / len(ys)))
-    return merged_h, raw_h, raw_v
+    return merged_h, raw_h + line_h, raw_v
 
 
 def _ruled_grids(drawings):
@@ -1293,7 +1299,13 @@ def _ruled_grids(drawings):
                 continue
             rows.append([(x0, top, x1, bottom) for x0, x1 in zip(columns, columns[1:])])
         save_grid(left, right, rows)
-    return grids
+
+    # Complete grids never overlap. Overlapping candidates come from merged cells (a rule that
+    # skips a column which spans several rows); leave such tables to the other detectors
+    # rather than letting partial grids claim the same cells twice.
+    def overlap(a, b):
+        return min(a[2], b[2]) - max(a[0], b[0]) > 2 and min(a[3], b[3]) - max(a[1], b[1]) > 2
+    return [g for g in grids if not any(o is not g and overlap(g[0], o[0]) for o in grids)]
 
 
 def _is_vector_diagram(table, drawings) -> bool:
@@ -1327,7 +1339,14 @@ def _is_vector_diagram(table, drawings) -> bool:
     return len(table.rows) <= 3 or has_missing or (diags + curves) >= 6
 
 
-def _horizontal_rules(page, drawings):
+def _text_lines_in(box, words) -> int:
+    """Number of distinct text lines (baselines) whose words sit inside ``box``."""
+    mids = sorted((w[1] + w[3]) / 2 for w in words
+                  if box.x0 <= (w[0] + w[2]) / 2 <= box.x1 and box.y0 <= (w[1] + w[3]) / 2 <= box.y1)
+    return sum(1 for i, m in enumerate(mids) if i == 0 or m - mids[i - 1] > 3)
+
+
+def _horizontal_rules(page, drawings, words=None):
     """Horizontal rules as (x0, x1, y): drawn lines, hairline rectangles, and the top and
     bottom edges of non-white filled bands (shaded table rows)."""
     segs = []
@@ -1346,9 +1365,10 @@ def _horizontal_rules(page, drawings):
         col = d.get("color")
         visible_stroke = col is None or min(col) < 0.985
         # Skip straight edges belonging to a closed non-shaded rounded-corner card box so
-        # stacked outlined cards are not mistaken for horizontal table rules.
+        # stacked outlined cards are not mistaken for horizontal table rules. A rounded box
+        # holding a single line of text (a label and its value) is a table row and keeps them.
         r_box = d["rect"]
-        rounded_card = not shaded and r_box.height > 2.5 and any(it[0] == "c" for it in d["items"])
+        rounded_card = not shaded and r_box.height > 2.5 and any(it[0] == "c" for it in d["items"])             and (words is None or _text_lines_in(r_box, words) >= 2)
         for it in d["items"]:
             if it[0] == "l" and visible_stroke and not rounded_card:
                 a, b = it[1], it[2]
@@ -1490,7 +1510,7 @@ def _extract_detected_table(page, t, spans, D, warnings, rules=()):
     return _build_text_table(page, t.bbox, cols, spans, D, warnings, rules, adopt_right=True)
 
 
-def _shaded_band_tables(page, drawings, words, taken):
+def _shaded_band_tables(page, drawings, words, taken, finder=()):
     """Zebra-striped or shaded-band borderless tables: a dark header band plus alternating
     shaded/unshaded row bands (either full-width row fills or touching per-cell fills) with
     multi-column text. Returns [(bbox, cell_rows, cols)]."""
@@ -1514,6 +1534,7 @@ def _shaded_band_tables(page, drawings, words, taken):
         rects.append(cand)
     if not rects:
         return []
+    _, _, v_rules = _grid_segments(drawings)
 
     # Merge horizontally touching filled rects on the same row into full bands.
     rects.sort(key=lambda r: (round(r[1]), r[0]))
@@ -1707,6 +1728,18 @@ def _shaded_band_tables(page, drawings, words, taken):
             bbox = (gx0, y_top, gx1, y_bot)
             if any(_center_in(bbox, t) or _center_in(t, bbox) for t in taken):
                 continue
+            # PyMuPDF's finder read this table as one table (a single table spanning these columns
+            # from this top or above): keep that reading. When it found only fragments, or
+            # nothing, this detector takes over.
+            pieces = [t for t in finder if min(bbox[2], t[2]) - max(bbox[0], t[0]) > 4
+                      and min(bbox[3], t[3]) - max(bbox[1], t[1]) > 4]
+            if len(pieces) == 1 and pieces[0][0] <= bbox[0] + 4 and pieces[0][2] >= bbox[2] - 4                     and pieces[0][1] <= bbox[1] + 4:
+                continue
+            # Only borderless tables: shaded rows inside a grid with vertical rules (drawn lines
+            # or hairline rectangles) are a ruled table, read by the grid and table finders.
+            if any(gx0 + 3 < vx < gx1 - 3 and min(vy1, y_bot) - max(vy0, y_top) >= 6
+                   for vx, vy0, vy1 in v_rules):
+                continue
             used_cols = {max((i for i, c in enumerate(xs[:-1]) if c - 2 <= (w[0] + w[2]) / 2), default=0)
                          for w in inside}
             if len(used_cols) < 2:
@@ -1722,7 +1755,23 @@ def _vertical_rule_tables(drawings, words, taken):
     (stacked row segments) and open-sided ruled tables (no outer left/right borders,
     possibly with vertically merged rowspan cells).
     Returns [(bbox, cell_rows_or_none, cols)]."""
-    _, _, raw_v = _grid_segments(drawings)
+    # Stroked vertical lines only: hairline rectangles cut into one piece per cell (common in
+    # word-processor tables) are full ruled grids, left to _ruled_grids and the table finder;
+    # read here as stacked row segments they would split such tables row by row.
+    raw_v = []
+    for d in drawings:
+        if d["type"] == "f":
+            continue
+        col = d.get("color")
+        if col is not None and min(col) >= 0.985:
+            continue
+        for it in d["items"]:
+            if it[0] != "l":
+                continue
+            a, b = it[1], it[2]
+            if abs(a.x - b.x) <= 1.0 and abs(a.y - b.y) >= 6.0:
+                y0, y1 = sorted((a.y, b.y))
+                raw_v.append(((a.x + b.x) / 2, y0, y1))
     if not raw_v:
         return []
     h_lines = _stroked_h_lines(drawings)
@@ -2160,7 +2209,12 @@ def _looks_like_code(D: _Doc, lines) -> bool:
     # Dedicated monospace blocks (in a document whose body is proportional) are code/query
     # listings even when they contain CJK search terms, long lines, or ellipses ("...").
     if not _is_mono_font(D.body_sig[0]) and all(_is_mono(sp) for sp in sps):
-        return len(texts) >= 2 or any(ch in texts[0] for ch in ("\\", "/", "=", "_", "{", "}", "[", "]", " -"))
+        if len(texts) >= 2:
+            return True
+        # a single monospace line that ends like a sentence is a printed string, not code
+        if re.search(r"[.!?。]$", texts[0]):
+            return False
+        return any(ch in texts[0] for ch in ("\\", "/", "=", "_", "{", "}", "[", "]", " -"))
     if len(texts) < 3 or any(_BULLET_RE.match(t) for t in texts):
         return False
     # enumerated items (①, 가., 1.) and CJK prose in a non-body font are text, not code
@@ -2354,7 +2408,9 @@ def _merge_mono_blocks(D: "_Doc", blocks, regions):
             nl = [l for l in b["lines"] if _line_text(l).strip()][0]
             size = max(sp["size"] for sp in pl["spans"])
             nsize = max(sp["size"] for sp in nl["spans"])
-            if abs(size - nsize) < 0.8 and -2 <= nl["bbox"][1] - pl["bbox"][3] < 2.2 * size:
+            # consecutive lines of one listing sit at normal line spacing; monospace lines set
+            # apart by a blank line or more are separate strings, not one code block
+            if abs(size - nsize) < 0.8 and -2 <= nl["bbox"][1] - pl["bbox"][3] < size:
                 bb = prev["bbox"]
                 out[-1] = dict(prev, lines=prev["lines"] + b["lines"],
                                bbox=(min(bb[0], b["bbox"][0]), bb[1],
@@ -3164,10 +3220,19 @@ def verify(pdf_bytes: bytes, markdown: str, D: _Doc | None = None, omitted=()) -
     text, margins = body[0], margin[0]
     # "*" is dropped on both sides: bold/italic markers may sit inside a word ("**ab**c").
     a = _tokens(("".join(text) + " " + "".join(margins)).replace("*", "").replace("\u00ad", ""))
-    md = re.sub(r"<!--.*?-->", " ", markdown)
-    md = re.sub(r"!\[(?:\\.|[^\]\\])*\]\([^)]*\)", " ", md)
-    md = re.sub(r"(?<!\\)</?[A-Za-z][^>\n]*>", " ", md)
-    md = re.sub(r"\\([\\*<>\[\]&\x60|])", r"\1", md)
+    # Code blocks hold their text literally: tags and backslashes in them are content. Markup
+    # is removed only outside the fences.
+    parts = re.split(r"(^```[^\n]*\n.*?^```$)", markdown, flags=re.S | re.M)
+    cleaned = []
+    for i, part in enumerate(parts):
+        if i % 2:
+            cleaned.append(re.sub(r"^```[^\n]*\n|^```$", " ", part, flags=re.M))
+            continue
+        md = re.sub(r"<!--.*?-->", " ", part)
+        md = re.sub(r"!\[(?:\\.|[^\]\\])*\]\([^)]*\)", " ", md)
+        md = re.sub(r"(?<!\\)</?[A-Za-z][^>\n]*>", " ", md)
+        cleaned.append(re.sub(r"\\([\\*<>\[\]&\x60|])", r"\1", md))
+    md = "".join(cleaned)
     b = _tokens(md.replace("*", ""))
     om = _tokens(" ".join(omitted))
     hid = _tokens(" ".join(D.hidden_text))
