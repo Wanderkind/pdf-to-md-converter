@@ -44,6 +44,7 @@ def run(pdf_js, opts_json, md_name):
     res = convert(pdf_js.to_bytes(), Options(**o))
     out = {
         "markdown": res.markdown,
+        "page_starts": res.page_starts,
         "stats": res.stats,
         "warnings": res.warnings,
         "assets": {k: base64.b64encode(v).decode() for k, v in res.assets.items()},
@@ -60,7 +61,8 @@ def render_pages(pdf_js, width):
     for page in doc:
         zoom = min(3.0, max(0.5, width / page.rect.width))
         pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
-        pages.append(base64.b64encode(pix.tobytes("png")).decode())
+        pages.append({"png": base64.b64encode(pix.tobytes("png")).decode(),
+                      "width": pix.width, "height": pix.height})
     return json.dumps(pages)
 `);
   const versions = {

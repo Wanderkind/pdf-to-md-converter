@@ -141,6 +141,7 @@ class Result:
     warnings: list = field(default_factory=list)
     stats: dict = field(default_factory=dict)
     omitted: list = field(default_factory=list)     # text dropped on purpose (repeated table headers)
+    page_starts: dict[int, int] = field(default_factory=dict)  # PDF page -> zero-based Markdown line
 
     def to_zip(self, md_name: str = "document.md") -> bytes:
         buf = io.BytesIO()
@@ -3038,6 +3039,7 @@ def _postprocess(blocks, D: _Doc, opts: Options, res: Result):
 
 def _render(blocks, D: _Doc, opts: Options, res: Result) -> str:
     parts: list[str] = []
+    page_parts: dict[int, int] = {}
     in_center = False
 
     def center(on):
@@ -3058,6 +3060,7 @@ def _render(blocks, D: _Doc, opts: Options, res: Result) -> str:
                 center(False)
                 if not b.get("cover"):
                     parts.append("---")
+        part_index = len(parts)
         if k == "marker":
             nxt = next((x for x in blocks[i + 1:] if x["kind"] != "marker"), None)
             if in_center and not (nxt and nxt.get("cover")):
@@ -3138,12 +3141,27 @@ def _render(blocks, D: _Doc, opts: Options, res: Result) -> str:
                 src = f"{opts.asset_dir}/{name}"
                 res.assets[src] = b["data"]
             parts.append(f"![{alt}]({src})")
+        # A blank page or one wholly absorbed into a preceding block has no start of its own.
+        if k != "marker" and len(parts) > part_index:
+            page_parts.setdefault(b["page"], part_index)
         i += 1
     if in_center:
         parts.append("</div>")
-    text = "\n\n".join(parts)
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip() + "\n"
+
+    part_pages = {index: page for page, index in page_parts.items()}
+    text = []
+    line = 0
+    for index, part in enumerate(parts):
+        part = re.sub(r"\n{3,}", "\n\n", part.strip("\n"))
+        if not part:
+            continue
+        if not text:
+            part = part.lstrip()
+        if index in part_pages:
+            res.page_starts[part_pages[index]] = line
+        text.append(part)
+        line += part.count("\n") + 2
+    return "\n\n".join(text).rstrip() + "\n"
 
 
 # --------------------------------------------------------------------------- verification
