@@ -74,16 +74,23 @@ function b64ToBytes(b64) {
   return out;
 }
 
-function renderPreview(md, assets) {
+function renderPreview(md, assets, pageStarts) {
+  if (!window.marked || !window.DOMPurify) return null;
   // separate image files are shown inline in the preview only
   let text = md;
+  if (pageStarts) {
+    const lines = text.split("\n");
+    for (const [page, line] of Object.entries(pageStarts)) {
+      lines[line] = `<div data-pdf-page="${page}"></div>\n\n` + lines[line];
+    }
+    text = lines.join("\n");
+  }
   for (const [path, b64] of Object.entries(assets || {})) {
     const ext = path.split(".").pop().toLowerCase();
     const mime = ext === "jpg" || ext === "jpeg" ? "image/jpeg" : "image/" + ext;
     text = text.split("](" + path + ")").join("](data:" + mime + ";base64," + b64 + ")");
   }
   text = text.replace(/<!--[\s\S]*?-->/g, "");
-  if (!window.marked || !window.DOMPurify) return null;
   return DOMPurify.sanitize(marked.parse(text, { gfm: true }));
 }
 
@@ -99,8 +106,10 @@ function renderPages(bytes) {
 function pdfPages(pages, name, url) {
   const wrap = document.createElement("div");
   wrap.className = "pdf-pages";
-  pages.forEach((b64, i) => {
-    const img = Object.assign(document.createElement("img"), { src: "data:image/png;base64," + b64, loading: "lazy" });
+  pages.forEach(({ png, width, height }, i) => {
+    const img = Object.assign(document.createElement("img"), {
+      src: "data:image/png;base64," + png, width, height, loading: "lazy",
+    });
     img.dataset.i18nAlt = "page_alt";
     img.dataset.i18nVars = JSON.stringify({ name, n: i + 1 });
     img.alt = t("page_alt", { name, n: i + 1 });
@@ -114,6 +123,56 @@ function pdfPages(pages, name, url) {
   setText(link, "open_pdf");
   note.append(link);
   return [note, wrap];
+}
+
+function syncSplitScroll(pdf, markdown) {
+  const labels = pdf.querySelectorAll(".page-label");
+  const scrollTops = new WeakMap([[pdf, pdf.scrollTop], [markdown, markdown.scrollTop]]);
+
+  // Interpolate between matching page starts and keep both ends reachable.
+  function scrollPosition(pane) {
+    return {
+      limit: pane.scrollHeight - pane.clientHeight,
+      top: pane.scrollTop,
+      viewportTop: pane.getBoundingClientRect().top + pane.clientTop,
+    };
+  }
+
+  function follow(source, target) {
+    const from = scrollPosition(source);
+    if (scrollTops.get(source) === from.top) return;
+    scrollTops.set(source, from.top);
+    const to = scrollPosition(target);
+    const anchors = markdown.querySelectorAll("[data-pdf-page]");
+    if (from.limit <= 0 || to.limit <= 0 || !anchors.length) return;
+
+    let start = 0;
+    let targetStart = 0;
+    let end = from.limit;
+    let targetEnd = to.limit;
+    for (const anchor of anchors) {
+      const label = labels[Number(anchor.dataset.pdfPage) - 1];
+      if (!label) continue;
+      const [fromAnchor, toAnchor] = source === pdf ? [label, anchor] : [anchor, label];
+      const next = fromAnchor.getBoundingClientRect().top - from.viewportTop + from.top;
+      const targetNext = toAnchor.getBoundingClientRect().top - to.viewportTop + to.top;
+      if (next <= start || targetNext <= targetStart || next >= from.limit || targetNext >= to.limit) continue;
+      if (from.top <= next) {
+        end = next;
+        targetEnd = targetNext;
+        break;
+      }
+      start = next;
+      targetStart = targetNext;
+    }
+    const progress = Math.min(1, Math.max(0, (from.top - start) / (end - start)));
+    target.scrollTop = targetStart + progress * (targetEnd - targetStart);
+    // Ignore the event from this write, while allowing a user to switch panes immediately.
+    scrollTops.set(target, target.scrollTop);
+  }
+
+  pdf.addEventListener("scroll", () => follow(pdf, markdown));
+  markdown.addEventListener("scroll", () => follow(markdown, pdf));
 }
 
 function addCard(name, bytes) {
@@ -138,8 +197,10 @@ function addCard(name, bytes) {
       try {
         pages = pages || renderPages(bytes);
         const url = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
-        target.replaceChildren(...pdfPages(await pages, name, url));
+        const [note, wrap] = pdfPages(await pages, name, url);
+        target.replaceChildren(note, wrap);
         delete target.dataset.i18n;
+        if (view === "split") syncSplitScroll(wrap, node.querySelector(".split-md"));
       } catch (err) {
         setText(target, "render_failed", { msg: err.message });
         delete target.dataset.filled;
@@ -217,7 +278,14 @@ function fillCard(node, name, r) {
     setText(splitMd, "preview_unavailable");
   } else {
     preview.innerHTML = html;
-    splitMd.innerHTML = html;
+    const renderSplit = () => {
+      splitMd.innerHTML = renderPreview(r.markdown, r.assets, r.page_starts);
+    };
+    if (node.querySelector(".split").hidden) {
+      node.querySelector('[data-view="split"]').addEventListener("click", renderSplit, { once: true });
+    } else {
+      renderSplit();
+    }
   }
 }
 

@@ -68,6 +68,14 @@ class SampleConversion(unittest.TestCase):
         data = res.markdown.split("](data:image/png;base64,")[1].split(")")[0]
         self.assertTrue(base64.b64decode(data).startswith(b"\x89PNG"))
 
+    def test_page_starts_locate_rendered_content_with_or_without_comments(self):
+        for markers in (True, False):
+            with self.subTest(page_markers=markers):
+                res = convert(self.pdf, Options(page_markers=markers))
+                lines = res.markdown.split("\n")
+                self.assertEqual(lines[res.page_starts[2]], "## 1. Introduction")
+                self.assertEqual("<!-- Page 2 -->" in res.markdown, markers)
+
 
 class BoxesAndCode(unittest.TestCase):
     @staticmethod
